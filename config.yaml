@@ -1,0 +1,29 @@
+# Audio Watermarking Configuration
+# All parameters are configurable. Edit before running experiments.
+
+audio:
+  sample_rate: 44100        # Expected sample rate (Hz)
+  channels: 1               # Mono only in Phase 1
+  bit_depth: 16             # 16-bit PCM
+
+watermark:
+  frame_size: 2048          # Samples per frame. Try: 1024, 2048, 4096
+  delta: 0.1                # Embedding strength (fraction of max magnitude)
+  payload_bits: 32          # Length of binary ID in bits
+  coeff_band_low: 8         # Lowest eligible DCT coefficient index (avoids DC)
+  coeff_band_high: 512      # Highest eligible DCT coefficient index
+  confidence_threshold: 0.0 # Min |a-b| for confident extraction (0 = always extract)
+  max_distortion_limit: 0.5 # Max fractional change allowed per coefficient
+
+experiment:
+  delta_sweep: [0.01, 0.05, 0.1, 0.2, 0.5]
+  frame_sizes: [1024, 2048, 4096]
+  awgn_snr_db: [20, 30, 40]
+  gain_db_values: [-6, -3, 3, 6]
+  resample_rates: [22050, 48000]
+  mp3_bitrates: [128, 64]
+
+paths:
+  input_dir: data/input
+  output_dir: data/output
+  results_dir: results
