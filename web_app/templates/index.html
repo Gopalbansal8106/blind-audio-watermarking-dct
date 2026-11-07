@@ -49,53 +49,59 @@
 
       <!-- Control Ribbon Card -->
       <section class="card">
-        <div class="control-grid">
+        <div class="control-panel">
           
-          <!-- Audio File Selector -->
-          <div class="form-group">
-            <label for="selectAudio">Audio Input Source</label>
-            <div style="display: flex; gap: 6px;">
-              <select id="selectAudio" class="form-control" style="flex: 1;">
-                <option value="music.wav">music.wav (Your Song, 17.5s)</option>
-                <option value="test_tone.wav">test_tone.wav (Synthetic Tone)</option>
-              </select>
-              <button class="btn-secondary" onclick="document.getElementById('fileUploadInput').click()" title="Upload any WAV or MP3">
-                Upload
+          <!-- Top Row: Audio Input & Watermark ID -->
+          <div class="control-row-1">
+            <!-- Audio File Selector -->
+            <div class="form-group">
+              <label for="selectAudio">Audio Input Source</label>
+              <div style="display: flex; gap: 8px;">
+                <select id="selectAudio" class="form-control" style="flex: 1;">
+                  <option value="music.wav">music.wav (Your Song, 17.5s)</option>
+                  <option value="test_tone.wav">test_tone.wav (Synthetic Tone)</option>
+                </select>
+                <button class="btn-secondary" onclick="document.getElementById('fileUploadInput').click()" title="Upload any WAV or MP3">
+                  Upload Custom
+                </button>
+                <input type="file" id="fileUploadInput" style="display: none;" accept="audio/*" onchange="handleFileUpload(event)">
+              </div>
+            </div>
+
+            <!-- 32-Bit Payload -->
+            <div class="form-group">
+              <label for="inputPayload">Watermark Binary ID (32 Bits)</label>
+              <div style="display: flex; gap: 8px;">
+                <input type="text" id="inputPayload" class="form-control" value="10110010011010011100101000110101" maxlength="32" style="letter-spacing: 0.06em;">
+                <button class="btn-secondary" onclick="randomizePayload()" title="Generate random 32-bit ID">🎲 Random</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Bottom Row: Key, Delta Slider, and Embed Button -->
+          <div class="control-row-2">
+            <!-- Secret Key -->
+            <div class="form-group">
+              <label for="inputKey">PRNG Shared Key</label>
+              <input type="text" id="inputKey" class="form-control" value="secret-demo-key-2026">
+            </div>
+
+            <!-- Embedding Margin Delta -->
+            <div class="form-group">
+              <label for="sliderDelta">Strength (&Delta; Margin)</label>
+              <div class="slider-container">
+                <input type="range" id="sliderDelta" min="0.02" max="0.40" step="0.02" value="0.10" oninput="document.getElementById('valDelta').innerText = this.value">
+                <span class="slider-val" id="valDelta">0.10</span>
+              </div>
+            </div>
+
+            <!-- Process Action -->
+            <div class="form-group" style="align-self: flex-end;">
+              <button class="btn-primary" id="btnProcess" onclick="runPipeline()" style="white-space: nowrap; padding: 10px 24px;">
+                <svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
+                Embed & Extract
               </button>
-              <input type="file" id="fileUploadInput" style="display: none;" accept="audio/*" onchange="handleFileUpload(event)">
             </div>
-          </div>
-
-          <!-- 32-Bit Payload -->
-          <div class="form-group">
-            <label for="inputPayload">Watermark Binary ID (32 Bits)</label>
-            <div style="display: flex; gap: 6px;">
-              <input type="text" id="inputPayload" class="form-control" value="10110010011010011100101000110101" maxlength="32" style="letter-spacing: 0.05em;">
-              <button class="btn-secondary" onclick="randomizePayload()" title="Generate random 32-bit ID">🎲</button>
-            </div>
-          </div>
-
-          <!-- Secret Key -->
-          <div class="form-group">
-            <label for="inputKey">PRNG Shared Key</label>
-            <input type="text" id="inputKey" class="form-control" value="secret-demo-key-2026">
-          </div>
-
-          <!-- Embedding Margin Delta -->
-          <div class="form-group">
-            <label for="sliderDelta">Strength (&Delta; Margin)</label>
-            <div class="slider-container">
-              <input type="range" id="sliderDelta" min="0.02" max="0.40" step="0.02" value="0.10" oninput="document.getElementById('valDelta').innerText = this.value">
-              <span class="slider-val" id="valDelta">0.10</span>
-            </div>
-          </div>
-
-          <!-- Process Action -->
-          <div class="form-group">
-            <button class="btn-primary" id="btnProcess" onclick="runPipeline()">
-              <svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
-              Embed & Extract
-            </button>
           </div>
 
         </div>

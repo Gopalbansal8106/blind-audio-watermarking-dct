@@ -160,8 +160,12 @@ async function runPipeline() {
     bitCardsData = data.bit_cards;
     renderRegisterGrid(bitCardsData);
 
-    // Inspect initial frame 0
-    inspectFrame(0);
+    // Inspect first active frame (Frame 1 if Frame 0 is silent intro)
+    let initFrame = 0;
+    if (bitCardsData.length > 1 && bitCardsData[0].confidence === 0 && bitCardsData[1].confidence > 0) {
+      initFrame = 1;
+    }
+    inspectFrame(initFrame);
 
   } catch (err) {
     console.error("Pipeline run failed:", err);
