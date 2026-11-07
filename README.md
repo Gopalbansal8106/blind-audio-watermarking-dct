@@ -71,6 +71,24 @@ python -m audio_watermarking experiment \
 
 ---
 
+## Interactive Web Dashboard & Real-Time Visualizer
+
+Launch the laboratory visualizer dashboard:
+
+```bash
+python web_app/app.py
+```
+Open **`http://127.0.0.1:5000`** in your browser.
+
+**Features:**
+- **Interactive 32-Bit Frame Register:** Click any bit chip to inspect its DCT frequency spectrum.
+- **DCT-II Spectrum & Pair Inspector:** Visualizes DC exclusion ($0..7$), active embedding band ($8..512$), and PRNG-selected coefficient pairs $(i, j)$ with before/after magnitudes.
+- **Robustness Attack Sandbox:** Live testing of AWGN noise, volume gain changes, and resampling round-trips.
+- **Audio A/B Listening Player:** Directly listen to clean original vs watermarked audio in the browser.
+- **Real-Time Microphone Detector:** Streams microphone input via HTML5 Web Audio API with a live oscilloscope and real-time DCT watermark extraction probe.
+
+---
+
 ## Algorithm
 
 ### Embedding
