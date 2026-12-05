@@ -183,12 +183,15 @@ function onWatermarkedArrived(info) {
   const dot = document.getElementById("receiverNotifyDot");
 
   bar.classList.add("ready");
-  txt.innerText = `Received ${info.filename} from ${info.sender_name} at ${info.received_at} (${info.duration_s}s, N=${info.frame_size}, ${info.n_bits} bits).`;
+  const repLabel = info.repetitions > 1 ? ` (${info.repetitions}x vote)` : "";
+  txt.innerText = `Received ${info.filename} from ${info.sender_name} at ${info.received_at} (${info.duration_s}s, N=${info.frame_size}, band=[8..${info.band_high || 256}], ${info.n_bits} bits${repLabel}).`;
   if (document.getElementById("viewDecoder").style.display === "none") {
     dot.style.display = "inline-block";
   }
 
   document.getElementById("decFrameSize").value = String(info.frame_size || 2048);
+  document.getElementById("decBandHigh").value = String(info.band_high || 256);
+  document.getElementById("decRepetitions").value = String(info.repetitions || 1);
   document.getElementById("decNBits").value = String(info.n_bits || 32);
 
   // Auto-run blind extraction if a key is entered
@@ -302,7 +305,9 @@ async function runPipeline() {
     payload: document.getElementById("inputPayload").value,
     key: document.getElementById("inputKey").value,
     delta: parseFloat(document.getElementById("sliderDelta").value),
-    distortion_limit: 50.0,
+    band_high: parseInt(document.getElementById("selectBandHigh").value, 10),
+    repetitions: parseInt(document.getElementById("selectRepetitions").value, 10),
+    distortion_limit: 100.0,
     frame_size: 2048,
   };
 
@@ -337,8 +342,9 @@ async function runPipeline() {
 
     document.getElementById("valNc").innerText = (data.nc >= 0 ? "+" : "") + data.nc.toFixed(4);
     document.getElementById("valSnr").innerText = data.snr_db > 100 ? "> 99 dB" : `${data.snr_db.toFixed(2)} dB`;
-    document.getElementById("valCapacity").innerText = `${data.embedded_count} / ${data.n_bits}`;
-    document.getElementById("subCapacity").innerText = `${data.skipped_count} frames skipped by distortion limit`;
+    const totalEmbed = data.total_embed_bits || data.n_bits;
+    document.getElementById("valCapacity").innerText = `${data.embedded_count} / ${totalEmbed}`;
+    document.getElementById("subCapacity").innerText = `${data.skipped_count} frames skipped (${data.repetitions || 1}x coding, band [8..${data.band_high || 256}])`;
 
     const pOrig = document.getElementById("playerOriginal");
     const pWm = document.getElementById("playerWatermarked");
@@ -657,6 +663,8 @@ async function handleDecoderUpload(event) {
   formData.append("file", file);
   formData.append("key", document.getElementById("decKey").value);
   formData.append("frame_size", document.getElementById("decFrameSize").value);
+  formData.append("band_high", document.getElementById("decBandHigh").value);
+  formData.append("repetitions", document.getElementById("decRepetitions").value);
   formData.append("n_bits", document.getElementById("decNBits").value);
   formData.append("reference_payload", document.getElementById("decRefPayload").value.trim());
 
@@ -667,6 +675,8 @@ async function runBlindDecode() {
   const payload = {
     key: document.getElementById("decKey").value,
     frame_size: parseInt(document.getElementById("decFrameSize").value, 10),
+    band_high: parseInt(document.getElementById("decBandHigh").value, 10),
+    repetitions: parseInt(document.getElementById("decRepetitions").value, 10),
     n_bits: parseInt(document.getElementById("decNBits").value, 10),
     reference_payload: document.getElementById("decRefPayload").value.trim(),
   };

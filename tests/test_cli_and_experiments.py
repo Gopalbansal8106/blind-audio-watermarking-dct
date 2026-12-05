@@ -151,3 +151,25 @@ def test_experiment_single_reports_attacked_snr(tmp_path):
     assert row is not None
     assert row["snr_watermarked_db"] > 35.0
     assert 18.0 < row["snr_db"] < 22.0
+
+
+def test_repetition_coding_corrects_single_copy_error():
+    """3x majority voting must recover the true bit when 1 of 3 copies flips."""
+    from audio_watermarking.embedder import repeat_payload
+    from audio_watermarking.extractor import BitResult, ExtractReport, decode_repeated_report
+
+    payload = [1, 0, 1, 1]
+    repeated = repeat_payload(payload, repetitions=3)
+    assert repeated == [1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1]
+
+    # Flip 1 copy of each bit (first 4 positions inverted)
+    corrupted = [0, 1, 0, 0, 1, 0, 1, 1, 1, 0, 1, 1]
+    raw_results = [
+        BitResult(bit=b, confidence=0.05, is_erasure=False, frame_idx=i, pair=(10 + i, 20 + i))
+        for i, b in enumerate(corrupted)
+    ]
+    raw_rep = ExtractReport(n_bits=12, n_erasures=0, payload=corrupted, bit_results=raw_results)
+    voted = decode_repeated_report(raw_rep, n_bits=4, repetitions=3)
+    assert voted.payload == payload
+    assert voted.n_erasures == 0
+

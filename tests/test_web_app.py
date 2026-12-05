@@ -43,8 +43,9 @@ def isolated_client(tmp_path, monkeypatch):
         "duration_s": 0.0,
         "frame_size": 2048,
         "band_low": 8,
-        "band_high": 512,
+        "band_high": 256,
         "n_bits": 32,
+        "repetitions": 1,
         "frames": [],
         "pairs": [],
         "extract_report": None,
@@ -228,4 +229,40 @@ def test_connect_peer_handshake_and_fresh_clone_presets(isolated_client, monkeyp
     latest = client.get("/api/received-latest").get_json()
     assert latest["paired_sender_name"] is not None
     assert latest["pair_counter"] == 1
+
+
+def test_process_with_3x_repetition_and_short_clip_guard(isolated_client):
+    client, in_dir, _ = isolated_client
+    payload = "10110010011010011100101000110101"
+
+    # 3s sample.wav has ~64 frames -> 3x repetition (needs 96 frames) must return clear 400
+    res_short = client.post("/api/process", json={
+        "filename": "sample.wav",
+        "payload": payload,
+        "repetitions": 3,
+        "band_high": 256,
+    })
+    assert res_short.status_code == 400
+    assert "96 frames" in res_short.get_json()["error"]
+
+    # Create a 5s clip (~107 frames) -> 3x repetition succeeds with BER=0.0
+    rng = np.random.default_rng(19)
+    long_sig = (rng.standard_normal(44100 * 5) * 0.15).astype(np.float64)
+    save_wav(str(in_dir / "long_clip.wav"), long_sig, 44100)
+
+    res_ok = client.post("/api/process", json={
+        "filename": "long_clip.wav",
+        "payload": payload,
+        "key": "rep-key-2026",
+        "delta": 0.15,
+        "band_high": 256,
+        "repetitions": 3,
+    })
+    assert res_ok.status_code == 200
+    data = res_ok.get_json()
+    assert data["repetitions"] == 3
+    assert data["total_embed_bits"] == 96
+    assert data["ber"] == 0.0
+    assert data["extracted_payload"] == payload
+
 

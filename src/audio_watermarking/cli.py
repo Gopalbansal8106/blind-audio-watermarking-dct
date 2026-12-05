@@ -73,16 +73,17 @@ def cmd_embed(args: argparse.Namespace) -> None:
     from .audio_io import load_wav, save_wav
     from .framing import split_frames, reconstruct
     from .key_sequence import generate_pairs
-    from .embedder import embed_payload
+    from .embedder import embed_payload, repeat_payload
 
     config = _load_config(args.config)
     key = _get_key(args.key_env)
     payload_bits = _parse_payload(args.payload)
+    repetitions = args.repetitions or config.get("repetitions", 1)
 
     frame_size = args.frame_size or config.get("frame_size", 2048)
     delta = args.delta or config.get("delta", 0.1)
     band_low = config.get("coeff_band_low", 8)
-    band_high = config.get("coeff_band_high", 512)
+    band_high = args.band_high or config.get("coeff_band_high", 512)
     max_dist = (
         args.max_distortion_limit
         if getattr(args, "max_distortion_limit", None) is not None
@@ -95,55 +96,63 @@ def cmd_embed(args: argparse.Namespace) -> None:
     print(f"  Duration: {meta.duration_s:.2f}s  |  {meta.frames} samples  |  {sr} Hz")
 
     n_bits = len(payload_bits)
-    pairs = generate_pairs(key, n_bits, frame_size, band_low, band_high)
+    encoded_bits = repeat_payload(payload_bits, repetitions)
+    total_embed_bits = len(encoded_bits)
+    pairs = generate_pairs(key, total_embed_bits, frame_size, band_low, band_high)
 
     frames, orig_len = split_frames(samples, frame_size)
-    if n_bits > len(frames):
+    if total_embed_bits > len(frames):
         print(
-            f"[ERROR] Payload ({n_bits} bits) requires ≥ {n_bits} frames, "
+            f"[ERROR] Payload ({n_bits} bits x {repetitions} = {total_embed_bits}) requires >= {total_embed_bits} frames, "
             f"but audio only has {len(frames)} frames ({meta.duration_s:.2f}s). "
-            "Use a longer audio clip."
+            "Use a longer audio clip or reduce repetitions."
         )
         sys.exit(1)
 
-    print(f"Embedding {n_bits}-bit payload  |  frame_size={frame_size}  |  delta={delta}")
-    wm_frames, report = embed_payload(frames, pairs, payload_bits, delta, max_dist)
+    print(
+        f"Embedding {n_bits}-bit payload (x{repetitions})  |  frame_size={frame_size}  "
+        f"|  band=[{band_low},{band_high})  |  delta={delta}"
+    )
+    wm_frames, report = embed_payload(frames, pairs, encoded_bits, delta, max_dist)
 
     if report.n_skipped > 0:
-        print(f"[WARN] {report.n_skipped}/{n_bits} bit(s) could not be embedded (distortion limit). "
+        print(f"[WARN] {report.n_skipped}/{total_embed_bits} bit(s) could not be embedded (distortion limit). "
               "These frames are left unmodified.")
 
     watermarked = reconstruct(wm_frames, orig_len)
     clip_count = save_wav(args.output, watermarked, sr)
 
     print(f"Saved watermarked audio: {args.output}")
-    print(f"  Embedded: {report.n_embedded}/{n_bits}  |  Skipped: {report.n_skipped}  |  Clips: {clip_count}")
+    print(f"  Embedded: {report.n_embedded}/{total_embed_bits}  |  Skipped: {report.n_skipped}  |  Clips: {clip_count}")
 
 
 def cmd_extract(args: argparse.Namespace) -> None:
     from .audio_io import load_wav
     from .framing import split_frames
     from .key_sequence import generate_pairs
-    from .extractor import extract_payload
+    from .extractor import decode_repeated_report, extract_payload
 
     config = _load_config(args.config)
     key = _get_key(args.key_env)
 
     frame_size = args.frame_size or config.get("frame_size", 2048)
     n_bits = args.payload_bits or config.get("payload_bits", 32)
+    repetitions = args.repetitions or config.get("repetitions", 1)
     band_low = config.get("coeff_band_low", 8)
-    band_high = config.get("coeff_band_high", 512)
+    band_high = args.band_high or config.get("coeff_band_high", 512)
     conf_thresh = config.get("confidence_threshold", 0.0)
     expected_sr = config.get("sample_rate", 44100)
 
     print(f"Loading: {args.input}")
     samples, sr, meta = load_wav(args.input, expected_sr=expected_sr)
 
-    pairs = generate_pairs(key, n_bits, frame_size, band_low, band_high)
+    total_extract_bits = n_bits * repetitions
+    pairs = generate_pairs(key, total_extract_bits, frame_size, band_low, band_high)
     frames, _ = split_frames(samples, frame_size)
 
-    print(f"Extracting {n_bits}-bit payload  |  frame_size={frame_size}")
-    report = extract_payload(frames, pairs, n_bits, conf_thresh)
+    print(f"Extracting {n_bits}-bit payload (x{repetitions})  |  frame_size={frame_size}")
+    raw_report = extract_payload(frames, pairs, total_extract_bits, conf_thresh)
+    report = decode_repeated_report(raw_report, n_bits, repetitions)
 
     payload_str = report.payload_str()
     print(f"\nExtracted payload: {payload_str}")
@@ -161,14 +170,15 @@ def cmd_evaluate(args: argparse.Namespace) -> None:
     from .metrics import compute_all_metrics
     from .key_sequence import generate_pairs
     from .framing import split_frames
-    from .extractor import extract_payload
+    from .extractor import decode_repeated_report, extract_payload
 
     config = _load_config(args.config)
     reference_bits = _parse_payload(args.payload)
     expected_sr = config.get("sample_rate", 44100)
     frame_size = args.frame_size or config.get("frame_size", 2048)
+    repetitions = args.repetitions or config.get("repetitions", 1)
     band_low = config.get("coeff_band_low", 8)
-    band_high = config.get("coeff_band_high", 512)
+    band_high = args.band_high or config.get("coeff_band_high", 512)
     conf_thresh = config.get("confidence_threshold", 0.0)
 
     print(f"Loading original:    {args.original}")
@@ -189,9 +199,11 @@ def cmd_evaluate(args: argparse.Namespace) -> None:
     erasure_mask = None
     if key:
         n_bits = len(reference_bits)
-        pairs = generate_pairs(key, n_bits, frame_size, band_low, band_high)
+        total_extract = n_bits * repetitions
+        pairs = generate_pairs(key, total_extract, frame_size, band_low, band_high)
         wm_frames, _ = split_frames(watermarked, frame_size)
-        report = extract_payload(wm_frames, pairs, n_bits, conf_thresh)
+        raw_report = extract_payload(wm_frames, pairs, total_extract, conf_thresh)
+        report = decode_repeated_report(raw_report, n_bits, repetitions)
         extracted_bits = report.payload
         erasure_mask = [br.is_erasure for br in report.bit_results]
 
@@ -260,6 +272,8 @@ def main() -> None:
     p_embed.add_argument("--frame-size", type=int, default=None)
     p_embed.add_argument("--delta", type=float, default=None)
     p_embed.add_argument("--max-distortion-limit", type=float, default=None)
+    p_embed.add_argument("--band-high", type=int, default=None)
+    p_embed.add_argument("--repetitions", type=int, default=None)
 
     # ---- extract ----
     p_extract = sub.add_parser("extract", help="Blindly extract payload from watermarked WAV.")
@@ -269,6 +283,8 @@ def main() -> None:
     p_extract.add_argument("--frame-size", type=int, default=None)
     p_extract.add_argument("--payload-bits", type=int, default=None,
                            help="Number of bits to extract (overrides config).")
+    p_extract.add_argument("--band-high", type=int, default=None)
+    p_extract.add_argument("--repetitions", type=int, default=None)
 
     # ---- evaluate ----
     p_eval = sub.add_parser("evaluate", help="Compute SNR/BER/NC metrics.")
@@ -277,6 +293,8 @@ def main() -> None:
     p_eval.add_argument("--payload", required=True, help="Reference binary payload string.")
     p_eval.add_argument("--key-env", default=None, help="Key env var (for blind re-extraction).")
     p_eval.add_argument("--frame-size", type=int, default=None)
+    p_eval.add_argument("--band-high", type=int, default=None)
+    p_eval.add_argument("--repetitions", type=int, default=None)
 
     # ---- experiment ----
     p_exp = sub.add_parser("experiment", help="Run full experiment sweep.")

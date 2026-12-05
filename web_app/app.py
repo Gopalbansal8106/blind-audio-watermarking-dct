@@ -36,8 +36,12 @@ if SRC_DIR not in sys.path:
 
 from audio_watermarking.audio_io import AudioFormatError, generate_test_tone, load_wav, save_wav
 from audio_watermarking.attacks import awgn, gain_change, resample_roundtrip
-from audio_watermarking.embedder import embed_payload
-from audio_watermarking.extractor import extract_bit_from_frame, extract_payload
+from audio_watermarking.embedder import embed_payload, repeat_payload
+from audio_watermarking.extractor import (
+    decode_repeated_report,
+    extract_bit_from_frame,
+    extract_payload,
+)
 from audio_watermarking.framing import reconstruct, split_frames
 from audio_watermarking.key_sequence import KeySequenceError, generate_pairs
 from audio_watermarking.metrics import ber, normalized_correlation, snr_db
@@ -67,10 +71,11 @@ active_session: Dict[str, Any] = {
     "key": "secret-demo-key-2026",
     "payload_str": "10110010011010011100101000110101",
     "delta": 0.1,
-    "distortion_limit": 50.0,
+    "distortion_limit": 100.0,
     "frame_size": 2048,
     "band_low": 8,
-    "band_high": 512,
+    "band_high": 256,
+    "repetitions": 1,
     "pairs": [],
     "orig_frames": [],
     "wm_frames": [],
@@ -89,8 +94,9 @@ received_session: Dict[str, Any] = {
     "duration_s": 0.0,
     "frame_size": 2048,
     "band_low": 8,
-    "band_high": 512,
+    "band_high": 256,
     "n_bits": 32,
+    "repetitions": 1,
     "frames": [],
     "pairs": [],
     "extract_report": None,
@@ -238,10 +244,14 @@ def process_audio():
     key = str(data.get("key", active_session["key"]))
     payload_str = str(data.get("payload", active_session["payload_str"])).strip()
     delta = float(data.get("delta", 0.1))
-    distortion_limit = float(data.get("distortion_limit", 50.0))
+    distortion_limit = float(data.get("distortion_limit", 100.0))
     frame_size = int(data.get("frame_size", 2048))
     band_low = int(data.get("band_low", 8))
-    band_high = int(data.get("band_high", 512))
+    band_high = int(data.get("band_high", 256))
+    repetitions = int(data.get("repetitions", 1))
+
+    if repetitions < 1 or repetitions > 7:
+        return jsonify({"error": "Repetitions must be between 1 and 7."}), 400
 
     if not key:
         return jsonify({"error": "PRNG Shared Key cannot be empty."}), 400
@@ -251,6 +261,8 @@ def process_audio():
         return jsonify({"error": err}), 400
     assert payload_bits is not None
     n_bits = len(payload_bits)
+    encoded_bits = repeat_payload(payload_bits, repetitions)
+    total_embed_bits = len(encoded_bits)
 
     filepath = os.path.join(INPUT_DIR, os.path.basename(filename))
     if not os.path.exists(filepath):
@@ -268,21 +280,23 @@ def process_audio():
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
 
-    if len(frames) < n_bits:
+    if len(frames) < total_embed_bits:
+        min_sec = total_embed_bits * frame_size / 44100.0
         return jsonify({
             "error": (
-                f"Audio has only {len(frames)} frames ({len(samples)/44100:.2f}s); "
-                f"need at least {n_bits} frames for {n_bits}-bit payload."
+                f"{repetitions}x repetition for {n_bits} bits needs {total_embed_bits} frames "
+                f"(~{min_sec:.2f}s), but audio only has {len(frames)} frames ({len(samples)/44100:.2f}s). "
+                f"Switch to 1x Single Pass or use a longer clip."
             )
         }), 400
 
     try:
-        pairs = generate_pairs(key, n_bits, frame_size, band_low, band_high)
+        pairs = generate_pairs(key, total_embed_bits, frame_size, band_low, band_high)
     except KeySequenceError as exc:
         return jsonify({"error": str(exc)}), 400
 
     wm_frames, embed_rep = embed_payload(
-        frames, pairs, payload_bits, delta=delta, max_distortion_limit=distortion_limit
+        frames, pairs, encoded_bits, delta=delta, max_distortion_limit=distortion_limit
     )
 
     wm_samples = reconstruct(wm_frames, orig_len)
@@ -296,7 +310,10 @@ def process_audio():
     reloaded_wm, _, _ = load_wav(wm_path, expected_sr=44100)
     reloaded_frames, _ = split_frames(reloaded_wm, frame_size)
 
-    extract_rep = extract_payload(reloaded_frames, pairs, n_bits, confidence_threshold=0.0)
+    raw_extract_rep = extract_payload(
+        reloaded_frames, pairs, total_embed_bits, confidence_threshold=0.0
+    )
+    extract_rep = decode_repeated_report(raw_extract_rep, n_bits, repetitions)
     erasure_mask = [br.is_erasure for br in extract_rep.bit_results]
 
     current_snr = snr_db(samples, reloaded_wm)
@@ -315,6 +332,7 @@ def process_audio():
         "frame_size": frame_size,
         "band_low": band_low,
         "band_high": band_high,
+        "repetitions": repetitions,
         "pairs": pairs,
         "orig_frames": frames,
         "wm_frames": reloaded_frames,
@@ -344,6 +362,10 @@ def process_audio():
         "duration_s": round(len(samples) / 44100.0, 2),
         "total_frames": len(frames),
         "n_bits": n_bits,
+        "repetitions": repetitions,
+        "total_embed_bits": total_embed_bits,
+        "band_low": band_low,
+        "band_high": band_high,
         "embedded_count": embed_rep.n_embedded,
         "skipped_count": embed_rep.n_skipped,
         "clip_count": clip_count,
@@ -485,9 +507,13 @@ def apply_attack():
     atk_frames, _ = split_frames(reloaded_atk, active_session["frame_size"])
     payload_bits = [int(b) for b in active_session["payload_str"]]
     n_bits = len(payload_bits)
+    repetitions = int(active_session.get("repetitions", 1))
     pairs = active_session["pairs"]
 
-    extract_rep = extract_payload(atk_frames, pairs, n_bits, confidence_threshold=0.0)
+    raw_extract_rep = extract_payload(
+        atk_frames, pairs, n_bits * repetitions, confidence_threshold=0.0
+    )
+    extract_rep = decode_repeated_report(raw_extract_rep, n_bits, repetitions)
     erasure_mask = [br.is_erasure for br in extract_rep.bit_results]
 
     new_ber = ber(payload_bits, extract_rep.payload, erasure_mask=erasure_mask)
@@ -672,6 +698,7 @@ def send_to_peer():
                 "band_low": str(active_session["band_low"]),
                 "band_high": str(active_session["band_high"]),
                 "n_bits": str(n_bits),
+                "repetitions": str(active_session.get("repetitions", 1)),
                 "sender_name": socket.gethostname(),
             }
             resp = requests.post(target_endpoint, files=files, data=form_data, timeout=15)
@@ -711,8 +738,9 @@ def receive_watermarked():
 
     frame_size = int(request.form.get("frame_size", 2048))
     band_low = int(request.form.get("band_low", 8))
-    band_high = int(request.form.get("band_high", 512))
+    band_high = int(request.form.get("band_high", 256))
     n_bits = int(request.form.get("n_bits", 32))
+    repetitions = int(request.form.get("repetitions", 1))
     sender_name = str(request.form.get("sender_name", request.remote_addr or "Peer PC"))
 
     raw_bytes = file.read()
@@ -739,6 +767,7 @@ def receive_watermarked():
         "band_low": band_low,
         "band_high": band_high,
         "n_bits": n_bits,
+        "repetitions": repetitions,
         "frames": frames,
         "pairs": [],
         "extract_report": None,
@@ -755,6 +784,7 @@ def receive_watermarked():
         "band_low": band_low,
         "band_high": band_high,
         "n_bits": n_bits,
+        "repetitions": repetitions,
         "bytes_received": len(raw_bytes),
         "event_counter": received_session["event_counter"],
     }
@@ -776,6 +806,7 @@ def get_received_latest():
         "band_low": received_session["band_low"],
         "band_high": received_session["band_high"],
         "n_bits": received_session["n_bits"],
+        "repetitions": received_session["repetitions"],
         "event_counter": received_session["event_counter"],
         "paired_sender_name": received_session["paired_sender_name"],
         "paired_at": received_session["paired_at"],
@@ -796,6 +827,7 @@ def blind_decode():
     band_low = received_session["band_low"]
     band_high = received_session["band_high"]
     n_bits = received_session["n_bits"]
+    repetitions = int(received_session.get("repetitions", 1))
     conf_thresh = 0.0
     reference_payload = ""
 
@@ -804,8 +836,9 @@ def blind_decode():
         key = str(request.form.get("key", "")).strip()
         frame_size = int(request.form.get("frame_size", 2048))
         band_low = int(request.form.get("band_low", 8))
-        band_high = int(request.form.get("band_high", 512))
+        band_high = int(request.form.get("band_high", 256))
         n_bits = int(request.form.get("n_bits", 32))
+        repetitions = int(request.form.get("repetitions", 1))
         conf_thresh = float(request.form.get("confidence_threshold", 0.0))
         reference_payload = str(request.form.get("reference_payload", "")).strip()
 
@@ -831,6 +864,7 @@ def blind_decode():
             "band_low": band_low,
             "band_high": band_high,
             "n_bits": n_bits,
+            "repetitions": repetitions,
             "frames": frames,
         })
     else:
@@ -840,6 +874,7 @@ def blind_decode():
         band_low = int(data.get("band_low", received_session["band_low"]))
         band_high = int(data.get("band_high", received_session["band_high"]))
         n_bits = int(data.get("n_bits", received_session["n_bits"]))
+        repetitions = int(data.get("repetitions", received_session.get("repetitions", 1)))
         conf_thresh = float(data.get("confidence_threshold", 0.0))
         reference_payload = str(data.get("reference_payload", "")).strip()
 
@@ -855,21 +890,29 @@ def blind_decode():
         received_session["band_low"] = band_low
         received_session["band_high"] = band_high
         received_session["n_bits"] = n_bits
+        received_session["repetitions"] = repetitions
 
     if not key:
         return jsonify({"error": "Enter the Shared Key to decode."}), 400
 
-    if len(frames) < n_bits:
+    total_extract_bits = n_bits * repetitions
+    if len(frames) < total_extract_bits:
         return jsonify({
-            "error": f"Audio has only {len(frames)} frames; need at least {n_bits}."
+            "error": (
+                f"Audio has only {len(frames)} frames; need at least "
+                f"{total_extract_bits} ({n_bits} bits x {repetitions})."
+            )
         }), 400
 
     try:
-        pairs = generate_pairs(key, n_bits, frame_size, band_low, band_high)
+        pairs = generate_pairs(key, total_extract_bits, frame_size, band_low, band_high)
     except KeySequenceError as exc:
         return jsonify({"error": str(exc)}), 400
 
-    extract_rep = extract_payload(frames, pairs, n_bits, confidence_threshold=conf_thresh)
+    raw_extract_rep = extract_payload(
+        frames, pairs, total_extract_bits, confidence_threshold=conf_thresh
+    )
+    extract_rep = decode_repeated_report(raw_extract_rep, n_bits, repetitions)
     received_session["pairs"] = pairs
     received_session["extract_report"] = extract_rep
 
@@ -980,7 +1023,8 @@ def process_live_mic():
     coeffs = dct2(samples)
 
     key = active_session.get("key", "secret-demo-key-2026")
-    pairs = generate_pairs(key, 32, 2048, 8, 512)
+    band_high = int(active_session.get("band_high", 256))
+    pairs = generate_pairs(key, 32, 2048, 8, band_high)
     probe_pair = pairs[0]
     bit_res = extract_bit_from_frame(coeffs, probe_pair, frame_idx=0)
 

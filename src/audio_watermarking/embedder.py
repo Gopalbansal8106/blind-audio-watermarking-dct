@@ -257,3 +257,10 @@ def embed_payload(
         frame_results=frame_results,
     )
     return watermarked, report
+
+
+def repeat_payload(payload_bits: List[int], repetitions: int = 1) -> List[int]:
+    """Repeat a binary payload ``repetitions`` times for majority-vote redundancy."""
+    if repetitions < 1:
+        raise ValueError(f"repetitions must be >= 1, got {repetitions}.")
+    return list(payload_bits) * repetitions

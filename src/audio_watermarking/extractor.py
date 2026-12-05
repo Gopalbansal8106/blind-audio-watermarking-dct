@@ -155,3 +155,68 @@ def extract_payload(
         payload=payload,
         bit_results=bit_results,
     )
+
+
+def decode_repeated_report(
+    raw_report: ExtractReport,
+    n_bits: int,
+    repetitions: int = 1,
+) -> ExtractReport:
+    """
+    Collapse a repetition-coded ExtractReport via per-bit majority voting.
+
+    Non-erased copies vote first; exact ties are broken by summed confidence.
+    """
+    if repetitions < 1:
+        raise ValueError(f"repetitions must be >= 1, got {repetitions}.")
+    if repetitions == 1:
+        return raw_report
+
+    expected_len = n_bits * repetitions
+    if len(raw_report.bit_results) != expected_len:
+        raise ValueError(
+            f"Expected {expected_len} bit results ({n_bits} x {repetitions}), "
+            f"got {len(raw_report.bit_results)}."
+        )
+
+    voted_results: List[BitResult] = []
+    voted_payload: List[int] = []
+    n_erasures = 0
+
+    for i in range(n_bits):
+        copies = [raw_report.bit_results[i + r * n_bits] for r in range(repetitions)]
+        valid = [c for c in copies if not c.is_erasure]
+        mean_conf = float(np.mean([c.confidence for c in copies]))
+
+        if not valid:
+            bit = 0
+            is_erasure = True
+            n_erasures += 1
+        else:
+            ones = sum(1 for c in valid if c.bit == 1)
+            zeros = len(valid) - ones
+            if ones != zeros:
+                bit = 1 if ones > zeros else 0
+            else:
+                conf_1 = sum(c.confidence for c in valid if c.bit == 1)
+                conf_0 = sum(c.confidence for c in valid if c.bit == 0)
+                bit = 1 if conf_1 > conf_0 else 0
+            is_erasure = False
+
+        voted_payload.append(bit)
+        voted_results.append(
+            BitResult(
+                bit=bit,
+                confidence=mean_conf,
+                is_erasure=is_erasure,
+                frame_idx=copies[0].frame_idx,
+                pair=copies[0].pair,
+            )
+        )
+
+    return ExtractReport(
+        n_bits=n_bits,
+        n_erasures=n_erasures,
+        payload=voted_payload,
+        bit_results=voted_results,
+    )

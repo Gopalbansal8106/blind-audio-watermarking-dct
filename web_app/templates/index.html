@@ -109,6 +109,25 @@
               <input type="text" id="inputKey" class="form-control" value="secret-demo-key-2026">
             </div>
 
+            <!-- Coefficient Band Preset -->
+            <div class="form-group">
+              <label for="selectBandHigh">Frequency Band</label>
+              <select id="selectBandHigh" class="form-control">
+                <option value="256" selected>Speech / Voice [8..256]</option>
+                <option value="512">Wide / Music [8..512]</option>
+                <option value="128">Low-Mid Only [8..128]</option>
+              </select>
+            </div>
+
+            <!-- Repetition Coding -->
+            <div class="form-group">
+              <label for="selectRepetitions">Error Resilience</label>
+              <select id="selectRepetitions" class="form-control">
+                <option value="1" selected>1x Single Pass (&ge;1.5s)</option>
+                <option value="3">3x Majority Vote (&ge;4.5s)</option>
+              </select>
+            </div>
+
             <!-- Embedding Margin Delta -->
             <div class="form-group">
               <label for="sliderDelta">Strength (&Delta; Margin)</label>
@@ -374,13 +393,30 @@
           </div>
 
           <div class="form-group">
-            <label for="decNBits">Expected Bits</label>
+            <label for="decBandHigh">Band</label>
+            <select id="decBandHigh" class="form-control">
+              <option value="256" selected>[8..256]</option>
+              <option value="512">[8..512]</option>
+              <option value="128">[8..128]</option>
+            </select>
+          </div>
+
+          <div class="form-group">
+            <label for="decRepetitions">Coding</label>
+            <select id="decRepetitions" class="form-control">
+              <option value="1" selected>1x</option>
+              <option value="3">3x Vote</option>
+            </select>
+          </div>
+
+          <div class="form-group">
+            <label for="decNBits">Bits</label>
             <input type="number" id="decNBits" class="form-control" value="32" min="1" max="256">
           </div>
 
           <div class="form-group">
             <label for="decRefPayload">Optional Ref ID (Eval Only)</label>
-            <input type="text" id="decRefPayload" class="form-control" placeholder="Leave blank for true blind decode">
+            <input type="text" id="decRefPayload" class="form-control" placeholder="Leave blank for blind decode">
           </div>
 
           <div class="form-group" style="align-self: flex-end;">
