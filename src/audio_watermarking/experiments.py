@@ -31,7 +31,7 @@ from .transforms import dct2, idct2
 from .key_sequence import generate_pairs
 from .embedder import embed_payload
 from .extractor import extract_payload
-from .metrics import compute_all_metrics
+from .metrics import compute_all_metrics, snr_db
 from .attacks import awgn, gain_change, resample_roundtrip, mp3_compress
 
 
@@ -97,7 +97,11 @@ def _run_single(
     )
 
     # Metrics
-    m = compute_all_metrics(original, watermarked, payload_bits, extract_report.payload)
+    erasure_mask = [br.is_erasure for br in extract_report.bit_results]
+    m = compute_all_metrics(
+        original, attacked, payload_bits, extract_report.payload, erasure_mask=erasure_mask
+    )
+    m["snr_watermarked_db"] = snr_db(original, reloaded)
     m["attack"] = attack_name
     m["frame_size"] = frame_size
     m["delta"] = delta

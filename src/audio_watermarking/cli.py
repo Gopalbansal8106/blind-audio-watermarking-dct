@@ -83,7 +83,11 @@ def cmd_embed(args: argparse.Namespace) -> None:
     delta = args.delta or config.get("delta", 0.1)
     band_low = config.get("coeff_band_low", 8)
     band_high = config.get("coeff_band_high", 512)
-    max_dist = config.get("max_distortion_limit", 0.5)
+    max_dist = (
+        args.max_distortion_limit
+        if getattr(args, "max_distortion_limit", None) is not None
+        else config.get("max_distortion_limit", 50.0)
+    )
     expected_sr = config.get("sample_rate", 44100)
 
     print(f"Loading: {args.input}")
@@ -182,14 +186,18 @@ def cmd_evaluate(args: argparse.Namespace) -> None:
             pass
 
     extracted_bits = reference_bits  # fallback if no key
+    erasure_mask = None
     if key:
         n_bits = len(reference_bits)
         pairs = generate_pairs(key, n_bits, frame_size, band_low, band_high)
         wm_frames, _ = split_frames(watermarked, frame_size)
         report = extract_payload(wm_frames, pairs, n_bits, conf_thresh)
         extracted_bits = report.payload
+        erasure_mask = [br.is_erasure for br in report.bit_results]
 
-    metrics = compute_all_metrics(original, watermarked, reference_bits, extracted_bits)
+    metrics = compute_all_metrics(
+        original, watermarked, reference_bits, extracted_bits, erasure_mask=erasure_mask
+    )
 
     print("\n=== Evaluation Results ===")
     print(f"  SNR : {metrics['snr_db']:.2f} dB")
@@ -251,6 +259,7 @@ def main() -> None:
                          help="Environment variable containing the key.")
     p_embed.add_argument("--frame-size", type=int, default=None)
     p_embed.add_argument("--delta", type=float, default=None)
+    p_embed.add_argument("--max-distortion-limit", type=float, default=None)
 
     # ---- extract ----
     p_extract = sub.add_parser("extract", help="Blindly extract payload from watermarked WAV.")

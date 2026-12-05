@@ -24,7 +24,7 @@ Formulas (documented):
 from __future__ import annotations
 
 import warnings
-from typing import List, Sequence
+from typing import Optional, Sequence
 
 import numpy as np
 
@@ -73,6 +73,7 @@ def snr_db(original: np.ndarray, watermarked: np.ndarray) -> float:
 def ber(
     reference: Sequence[int],
     extracted: Sequence[int],
+    erasure_mask: Optional[Sequence[bool]] = None,
 ) -> float:
     """
     Compute Bit Error Rate.
@@ -83,12 +84,16 @@ def ber(
         Original payload bits (evaluation use only).
     extracted : sequence of int (0 or 1)
         Bits recovered by the extractor.
+    erasure_mask : sequence of bool, optional
+        Boolean flags indicating erased (low-confidence) bits. When provided,
+        any bit marked as an erasure counts as an error regardless of its
+        fallback value.
 
     Returns
     -------
     ber_value : float
-        Fraction of bits that differ. Range [0.0, 1.0].
-        0.0 = perfect recovery; 1.0 = all bits flipped.
+        Fraction of bits that differ or were erased. Range [0.0, 1.0].
+        0.0 = perfect recovery; 1.0 = all bits wrong/erased.
     """
     ref = list(reference)
     ext = list(extracted)
@@ -100,7 +105,15 @@ def ber(
     if len(ref) == 0:
         raise ValueError("Empty payload: cannot compute BER.")
 
-    errors = sum(r != e for r, e in zip(ref, ext))
+    if erasure_mask is not None:
+        mask = list(erasure_mask)
+        if len(mask) != len(ref):
+            raise ValueError(
+                f"Length mismatch: reference={len(ref)}, erasure_mask={len(mask)}."
+            )
+        errors = sum(bool(erased) or (r != e) for r, e, erased in zip(ref, ext, mask))
+    else:
+        errors = sum(r != e for r, e in zip(ref, ext))
     return errors / len(ref)
 
 
@@ -148,6 +161,7 @@ def compute_all_metrics(
     watermarked: np.ndarray,
     reference_bits: Sequence[int],
     extracted_bits: Sequence[int],
+    erasure_mask: Optional[Sequence[bool]] = None,
 ) -> dict:
     """
     Compute SNR, BER, and NC together and return as a dictionary.
@@ -157,11 +171,13 @@ def compute_all_metrics(
     original : np.ndarray
         Original audio.
     watermarked : np.ndarray
-        Watermarked audio (same length).
+        Watermarked (or attacked) audio (same length).
     reference_bits : sequence of int
         True payload bits (evaluation only).
     extracted_bits : sequence of int
         Bits recovered by the extractor.
+    erasure_mask : sequence of bool, optional
+        Optional erasure flags so erased bits count as BER errors.
 
     Returns
     -------
@@ -169,6 +185,6 @@ def compute_all_metrics(
     """
     return {
         "snr_db": snr_db(original, watermarked),
-        "ber": ber(reference_bits, extracted_bits),
+        "ber": ber(reference_bits, extracted_bits, erasure_mask=erasure_mask),
         "nc": normalized_correlation(reference_bits, extracted_bits),
     }

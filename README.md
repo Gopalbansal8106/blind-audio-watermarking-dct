@@ -71,21 +71,30 @@ python -m audio_watermarking experiment \
 
 ---
 
-## Interactive Web Dashboard & Real-Time Visualizer
+## Interactive Web Dashboard & 2-PC Wi-Fi Mode
 
-Launch the laboratory visualizer dashboard:
+Launch the laboratory visualizer dashboard on both PCs (bound to `0.0.0.0` so Wi-Fi peers can connect):
 
 ```bash
 python web_app/app.py
 ```
-Open **`http://127.0.0.1:5000`** in your browser.
+Open **`http://127.0.0.1:5000`** in your local browser on each PC.
+
+### 2-PC Wi-Fi Setup (3 Machine Roles: Sender / Receiver / Test Mode)
+1. Clone this same repo onto **PC #1** and **PC #2**, install dependencies (`pip install -r requirements.txt`), connect both PCs to the same Wi-Fi/hotspot, and run `python web_app/app.py` on both.
+2. Open **`http://127.0.0.1:5000`** in each PC's browser and pick its **Machine Role** at the top:
+   - **`Receiver (PC #2)`**: Shows only this PC's LAN URL (e.g. `http://192.168.1.25:5000`), pairing status, and Blind Decoder (no encoder or original audio).
+   - **`Sender (PC #1)`**: Shows only the Encoder Workbench, PC Mic Capture, and Wi-Fi Connection bar. Paste PC #2's URL, click **Connect & Pair** (both dashboards turn green when paired), then click **Send to Receiver PC**.
+   - **`Test Mode (Same PC)`**: Shows both Sender and Receiver on a single machine with a 1-click **Use Localhost** button for loopback testing.
+3. PC #1 transmits **only `watermarked_transfer.wav` and public framing metadata** (`frame_size`, `band_low`, `band_high`, `n_bits`) — never original audio, key, or payload.
+4. PC #2 receives the WAV live and runs **blind extraction** using only its locally entered Shared Key.
 
 **Features:**
 - **Interactive 32-Bit Frame Register:** Click any bit chip to inspect its DCT frequency spectrum.
 - **DCT-II Spectrum & Pair Inspector:** Visualizes DC exclusion ($0..7$), active embedding band ($8..512$), and PRNG-selected coefficient pairs $(i, j)$ with before/after magnitudes.
-- **Robustness Attack Sandbox:** Live testing of AWGN noise, volume gain changes, and resampling round-trips.
-- **Audio A/B Listening Player:** Directly listen to clean original vs watermarked audio in the browser.
-- **Real-Time Microphone Detector:** Streams microphone input via HTML5 Web Audio API with a live oscilloscope and real-time DCT watermark extraction probe.
+- **Robustness Attack Sandbox:** Live testing of AWGN noise, volume gain changes, and resampling round-trips (with option to send the attacked WAV over Wi-Fi).
+- **Audio A/B Listening Player:** Listen to original, watermarked, attacked, and Wi-Fi-received audio in the browser.
+- **PC Microphone Capture & Probe:** Record a real mic clip (auto-trims leading silence) or run live frame-by-frame DCT probes via HTML5 Web Audio API.
 
 ---
 
@@ -227,22 +236,43 @@ python -m audio_watermarking experiment \
 python -m pytest tests/ -v
 ```
 
-**Results: 61 / 61 passed** (Python 3.12, pytest 9.2.0)
+**Results: 78 / 78 passed** (Python 3.12, pytest 9.2.0)
 
 Test coverage:
 - DCT/IDCT round-trip to ≤ 1×10⁻¹⁰ tolerance
 - Frame split/reconstruct preserves length and values
-- Key determinism, DC avoidance, band enforcement, no duplicates
-- Single-bit embed/extract, sign preservation, distortion limit
+- Key determinism, DC avoidance, band enforcement, no duplicates, wrong-key failure verification
+- Single-bit embed/extract, sign preservation, silence-pair skipping, distortion limit
+- Confidence threshold erasures counted in BER
 - Extractor API blindness (no original audio parameter)
 - SNR/BER/NC edge cases (silence, perfect match, all-flipped)
-- End-to-end WAV save → reload → blind extract
-- WAV clipping reported (not silent)
-- Format validation (wrong SR, stereo, missing file)
+- Attacks: AWGN target SNR, gain/clipping, resampling round-trip, missing-FFmpeg MP3 skip
+- CLI embed → extract → evaluate round-trip and experiment SNR tracking
+- Flask endpoints: process, attack, silence-trimmed upload, 2-PC Wi-Fi transfer & blind decode
+- WAV clipping reported (not silent) & format validation (wrong SR, stereo, missing file)
 
 ---
 
 ## Experimental Results
+
+### 1. Real Audio Benchmark (`music.wav`, 17.50 s, 44.1 kHz mono, `max_distortion_limit=50.0`)
+
+| frame_size | delta | Baseline SNR (dB) | Baseline BER | Baseline NC | Bits skipped |
+|-----------|-------|-------------------|--------------|-------------|-------------|
+| 1024      | 0.05  | 57.4              | 0.062        | 0.875       | 2/32        |
+| 2048      | 0.05  | 52.3              | **0.000**    | **1.000**   | 0/32        |
+| 2048      | 0.10  | 51.8              | **0.000**    | **1.000**   | 0/32        |
+| 2048      | 0.50  | 48.6              | **0.000**    | **1.000**   | 0/32        |
+| 4096      | 0.10  | 42.8              | **0.000**    | **1.000**   | 0/32        |
+| 4096      | 0.50  | 39.7              | **0.000**    | **1.000**   | 0/32        |
+
+- **Gain attacks (`-6 dB`, `-3 dB`, `+3 dB`, `+6 dB`)** at `fs=2048, delta=0.10`: **BER = 0.000**, **NC = 1.000** (pairwise magnitude ordering is gain-invariant).
+- **AWGN attacks** at `fs=4096, delta=0.50`: `AWGN 40 dB` → **BER = 0.000**, `AWGN 30 dB` → **BER = 0.000**, `AWGN 20 dB` → **BER = 0.031**.
+- **AWGN attacks** at `fs=2048, delta=0.10`: `AWGN 40 dB` → **BER = 0.094**, `AWGN 30 dB` → **BER = 0.125**, `AWGN 20 dB` → **BER = 0.250**.
+- **Resampling (`fs=1024, delta=0.01`)**: `22.05 kHz` → **BER = 0.125**, `48 kHz` → **BER = 0.094**.
+- **MP3 compression**: `SKIPPED` (FFmpeg not installed on test host).
+
+### 2. Earlier Synthetic Tone Baseline (`test_tone.wav`, `max_distortion_limit=0.5`)
 
 > **Audio**: Synthetic composite sine tone (440 + 880 + 1760 + 2640 Hz, 10 s, 44.1 kHz mono 16-bit PCM).
 > **Key**: Demo key (not a real secret). **Do not use demo keys in production.**

@@ -1,10 +1,22 @@
 /**
- * dashboard.js — Frontend DSP Workbench & Real-Time Controller
+ * dashboard.js — Frontend DSP Workbench, 2-PC Wi-Fi Transfer & Mic Controller
  */
 
 let activeFrameIndex = 0;
 let bitCardsData = [];
 let dctChart = null;
+let encoderHasRun = false;
+
+// Machine Role & 2-PC Connection State
+let currentRole = "test"; // 'sender' | 'receiver' | 'test'
+let localPort = "5000";
+
+// PC #2 Blind Decoder State
+let decActiveFrameIndex = 0;
+let decDctChart = null;
+let lastSeenEventCounter = 0;
+let lastSeenPairCounter = 0;
+let pollTimer = null;
 
 // Microphone Web Audio State
 let audioCtx = null;
@@ -13,31 +25,209 @@ let micSource = null;
 let analyserNode = null;
 let scriptNode = null;
 let isMicRunning = false;
-let micBuffer = [];
+let isMicRecording = false;
+let recordedChunks = [];
+let recordSampleRate = 44100;
 
-// Initialize on DOM load
 document.addEventListener("DOMContentLoaded", () => {
+  loadNetworkInfo();
   loadPresets();
   initDctChart();
-  runPipeline();
+  initDecoderDctChart();
+  initSocketListener();
+
+  const savedPeer = localStorage.getItem("wm_peer_url");
+  if (savedPeer) {
+    document.getElementById("inputPeerUrl").value = savedPeer;
+  }
+
+  const urlParams = new URLSearchParams(window.location.search);
+  const queryRole = urlParams.get("role");
+  const savedRole = localStorage.getItem("wm_role_mode");
+  const initialRole = ["sender", "receiver", "test"].includes(queryRole)
+    ? queryRole
+    : ["sender", "receiver", "test"].includes(savedRole)
+    ? savedRole
+    : "test";
+
+  setRoleMode(initialRole);
+  checkReceivedLatest();
 });
+
+function setRoleMode(role) {
+  currentRole = role;
+  localStorage.setItem("wm_role_mode", role);
+
+  document.getElementById("roleBtnSender").classList.toggle("active", role === "sender");
+  document.getElementById("roleBtnReceiver").classList.toggle("active", role === "receiver");
+  document.getElementById("roleBtnTest").classList.toggle("active", role === "test");
+
+  const tabWb = document.getElementById("tabWorkbench");
+  const tabDec = document.getElementById("tabDecoder");
+  const tabMic = document.getElementById("tabMic");
+  const loopbackBtn = document.getElementById("btnUseLoopback");
+  const desc = document.getElementById("roleDesc");
+
+  if (role === "sender") {
+    desc.innerText = "Sender Mode (PC #1): Encode watermark locally and send to Receiver PC over Wi-Fi.";
+    tabWb.style.display = "flex";
+    tabMic.style.display = "flex";
+    tabDec.style.display = "none";
+    if (loopbackBtn) loopbackBtn.style.display = "none";
+    if (document.getElementById("viewDecoder").style.display !== "none" ||
+        (document.getElementById("viewWorkbench").style.display === "none" && document.getElementById("viewMic").style.display === "none")) {
+      switchTab("workbench");
+    }
+    if (!encoderHasRun) {
+      encoderHasRun = true;
+      runPipeline();
+    }
+  } else if (role === "receiver") {
+    desc.innerText = "Receiver Mode (PC #2): Blind Decoder only — zero access to original audio or encoder.";
+    tabWb.style.display = "none";
+    tabMic.style.display = "none";
+    tabDec.style.display = "flex";
+    if (loopbackBtn) loopbackBtn.style.display = "none";
+    switchTab("decoder");
+  } else {
+    desc.innerText = "Test Mode (Same PC): Both Sender & Receiver on one machine via local loopback.";
+    tabWb.style.display = "flex";
+    tabMic.style.display = "flex";
+    tabDec.style.display = "flex";
+    if (loopbackBtn) loopbackBtn.style.display = "inline-flex";
+    if (!encoderHasRun) {
+      encoderHasRun = true;
+      runPipeline();
+    }
+  }
+}
+
+async function loadNetworkInfo() {
+  try {
+    const res = await fetch("/api/network-info");
+    const data = await res.json();
+    localPort = data.port || "5000";
+    const badge = document.getElementById("badgeLanUrl");
+    const decUrl = document.getElementById("decoderLanUrl");
+    if (badge) badge.innerText = `Wi-Fi: ${data.lan_ip}:${localPort}`;
+    if (decUrl) decUrl.innerText = data.receiver_url;
+  } catch (err) {
+    console.error("Could not load LAN info:", err);
+  }
+}
+
+function copyLanUrl() {
+  const txt = document.getElementById("decoderLanUrl").innerText;
+  if (navigator.clipboard) {
+    navigator.clipboard.writeText(txt);
+    const btn = document.getElementById("btnCopyLan");
+    if (btn) {
+      btn.innerText = "Copied";
+      setTimeout(() => { btn.innerText = "Copy"; }, 1200);
+    }
+  }
+}
+
+function initSocketListener() {
+  if (typeof io !== "undefined") {
+    try {
+      const socket = io();
+      socket.on("watermarked_received", (info) => {
+        onWatermarkedArrived(info);
+      });
+      socket.on("peer_paired", (info) => {
+        onPeerPaired(info);
+      });
+    } catch (e) {
+      console.warn("Socket.IO fallback to HTTP polling:", e);
+    }
+  }
+  // Always keep lightweight polling active as an offline-safe fallback
+  if (!pollTimer) {
+    pollTimer = setInterval(checkReceivedLatest, 2500);
+  }
+}
+
+async function checkReceivedLatest() {
+  try {
+    const res = await fetch("/api/received-latest");
+    const data = await res.json();
+    if (data.pair_counter && data.pair_counter !== lastSeenPairCounter) {
+      onPeerPaired({
+        sender_name: data.paired_sender_name,
+        paired_at: data.paired_at,
+        pair_counter: data.pair_counter,
+      });
+    }
+    if (data.has_file && data.event_counter !== lastSeenEventCounter) {
+      onWatermarkedArrived(data);
+    }
+  } catch (err) {
+    // Ignore transient network polls
+  }
+}
+
+function onPeerPaired(info) {
+  lastSeenPairCounter = info.pair_counter || (lastSeenPairCounter + 1);
+  const badge = document.getElementById("receiverConnBadge");
+  if (badge && info.sender_name) {
+    badge.innerText = `Paired: ${info.sender_name} (${info.paired_at})`;
+    badge.classList.add("active");
+  }
+}
+
+function onWatermarkedArrived(info) {
+  lastSeenEventCounter = info.event_counter || (lastSeenEventCounter + 1);
+  const bar = document.getElementById("incomingStatusBar");
+  const txt = document.getElementById("incomingStatusText");
+  const dot = document.getElementById("receiverNotifyDot");
+
+  bar.classList.add("ready");
+  txt.innerText = `Received ${info.filename} from ${info.sender_name} at ${info.received_at} (${info.duration_s}s, N=${info.frame_size}, ${info.n_bits} bits).`;
+  if (document.getElementById("viewDecoder").style.display === "none") {
+    dot.style.display = "inline-block";
+  }
+
+  document.getElementById("decFrameSize").value = String(info.frame_size || 2048);
+  document.getElementById("decNBits").value = String(info.n_bits || 32);
+
+  // Auto-run blind extraction if a key is entered
+  if (document.getElementById("decKey").value.trim()) {
+    runBlindDecode();
+  }
+}
 
 function switchTab(tab) {
   const tabWorkbench = document.getElementById("tabWorkbench");
+  const tabDecoder = document.getElementById("tabDecoder");
   const tabMic = document.getElementById("tabMic");
+
   const viewWorkbench = document.getElementById("viewWorkbench");
+  const viewDecoder = document.getElementById("viewDecoder");
   const viewMic = document.getElementById("viewMic");
+
+  tabWorkbench.classList.remove("active");
+  tabDecoder.classList.remove("active");
+  tabMic.classList.remove("active");
+
+  viewWorkbench.style.display = "none";
+  viewDecoder.style.display = "none";
+  viewMic.style.display = "none";
+
+  if (tab !== "mic" && isMicRunning) {
+    toggleMicrophone();
+  }
 
   if (tab === "workbench") {
     tabWorkbench.classList.add("active");
-    tabMic.classList.remove("active");
     viewWorkbench.style.display = "block";
-    viewMic.style.display = "none";
-    if (isMicRunning) toggleMicrophone();
+  } else if (tab === "decoder") {
+    tabDecoder.classList.add("active");
+    viewDecoder.style.display = "block";
+    document.getElementById("receiverNotifyDot").style.display = "none";
+    checkReceivedLatest();
   } else {
-    tabWorkbench.classList.remove("active");
     tabMic.classList.add("active");
-    viewWorkbench.style.display = "none";
     viewMic.style.display = "block";
   }
 }
@@ -48,12 +238,13 @@ async function loadPresets() {
     const data = await res.json();
     if (data.presets && data.presets.length > 0) {
       const select = document.getElementById("selectAudio");
+      const currentVal = select.value;
       select.innerHTML = "";
-      data.presets.forEach(p => {
+      data.presets.forEach((p) => {
         const opt = document.createElement("option");
         opt.value = p;
-        opt.innerText = p + (p.includes("music") ? " (Your Song, 17.5s)" : "");
-        if (p === "music.wav") opt.selected = true;
+        opt.innerText = p + (p === "music.wav" ? " (Your Song, 17.5s)" : "");
+        if (p === currentVal || (p === "music.wav" && !currentVal)) opt.selected = true;
         select.appendChild(opt);
       });
     }
@@ -81,7 +272,7 @@ async function handleFileUpload(event) {
   try {
     const res = await fetch("/api/upload", {
       method: "POST",
-      body: formData
+      body: formData,
     });
     const data = await res.json();
     if (data.status === "success") {
@@ -119,7 +310,7 @@ async function runPipeline() {
     const res = await fetch("/api/process", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload)
+      body: JSON.stringify(payload),
     });
     const data = await res.json();
 
@@ -128,15 +319,15 @@ async function runPipeline() {
       return;
     }
 
-    // Update Telemetry HUD
     document.getElementById("valBer").innerText = data.ber.toFixed(4);
     const wrongBits = Math.round(data.ber * data.n_bits);
     document.getElementById("subBer").innerText = `${wrongBits} / ${data.n_bits} incorrect bits recovered`;
-    
+
     const tagBer = document.getElementById("tagBer");
     if (data.ber === 0) {
       tagBer.innerText = "Perfect";
       tagBer.className = "metric-tag good";
+      tagBer.style = "";
     } else {
       tagBer.innerText = `${(data.ber * 100).toFixed(1)}% Error`;
       tagBer.className = "metric-tag";
@@ -149,44 +340,44 @@ async function runPipeline() {
     document.getElementById("valCapacity").innerText = `${data.embedded_count} / ${data.n_bits}`;
     document.getElementById("subCapacity").innerText = `${data.skipped_count} frames skipped by distortion limit`;
 
-    // Refresh Audio players
     const pOrig = document.getElementById("playerOriginal");
     const pWm = document.getElementById("playerWatermarked");
     pOrig.src = `/audio/original?t=${Date.now()}`;
     pWm.src = `/audio/watermarked?t=${Date.now()}`;
     document.getElementById("playerAttackedWrap").style.display = "none";
 
-    // Build 32-Bit Register
     bitCardsData = data.bit_cards;
-    renderRegisterGrid(bitCardsData);
+    renderRegisterGrid("registerGrid", bitCardsData, inspectFrame, activeFrameIndex);
 
-    // Inspect first active frame (Frame 1 if Frame 0 is silent intro)
     let initFrame = 0;
     if (bitCardsData.length > 1 && bitCardsData[0].confidence === 0 && bitCardsData[1].confidence > 0) {
       initFrame = 1;
     }
     inspectFrame(initFrame);
-
   } catch (err) {
     console.error("Pipeline run failed:", err);
   } finally {
     btn.disabled = false;
-    btn.innerHTML = `<svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg> Embed & Extract`;
+    btn.innerHTML = `<svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg> Embed &amp; Extract`;
   }
 }
 
-function renderRegisterGrid(cards) {
-  const grid = document.getElementById("registerGrid");
+function renderRegisterGrid(gridId, cards, clickHandler, selectedIdx) {
+  const grid = document.getElementById(gridId);
   grid.innerHTML = "";
 
   cards.forEach((c, idx) => {
     const chip = document.createElement("div");
-    chip.className = `bit-chip ${c.matched ? "matched" : "mismatched"} ${idx === activeFrameIndex ? "selected" : ""}`;
-    chip.id = `bitChip_${idx}`;
-    chip.onclick = () => inspectFrame(idx);
+    let statusClass = "matched";
+    if (c.matched === false) statusClass = "mismatched";
+    else if (c.matched === null) statusClass = "";
+
+    chip.className = `bit-chip ${statusClass} ${idx === selectedIdx ? "selected" : ""}`;
+    chip.id = `${gridId}_chip_${idx}`;
+    chip.onclick = () => clickHandler(idx);
 
     chip.innerHTML = `
-      <span class="bit-chip-label">B${String(idx).padStart(2, '0')}</span>
+      <span class="bit-chip-label">B${String(idx).padStart(2, "0")}</span>
       <span class="bit-chip-val">${c.extracted_bit}</span>
     `;
     grid.appendChild(chip);
@@ -195,28 +386,21 @@ function renderRegisterGrid(cards) {
 
 async function inspectFrame(idx) {
   activeFrameIndex = idx;
-
-  // Highlight selected chip
-  document.querySelectorAll(".bit-chip").forEach((el, i) => {
-    if (i === idx) el.classList.add("selected");
-    else el.classList.remove("selected");
+  document.querySelectorAll("#registerGrid .bit-chip").forEach((el, i) => {
+    el.classList.toggle("selected", i === idx);
   });
-
   document.getElementById("activeFrameBadge").innerText = `Selected: Frame ${idx} (Bit ${idx})`;
 
   try {
     const res = await fetch(`/api/frame-details/${idx}`);
     const data = await res.json();
-
     if (data.error) return;
 
-    // Update Subtitles
-    document.getElementById("dctSubtitle").innerText = 
-      `Frame ${idx} · ${data.time_start_s}s - ${data.time_end_s}s · N=2048 · Band [8..512]`;
-    document.getElementById("pairSubtitle").innerText = 
+    document.getElementById("dctSubtitle").innerText =
+      `Frame ${idx} · ${data.time_start_s}s - ${data.time_end_s}s · N=${data.frame_size} · Band [${data.band_low}..${data.band_high}]`;
+    document.getElementById("pairSubtitle").innerText =
       `Frame ${idx} · PRNG Derived Pair: (${data.pair.index_i}, ${data.pair.index_j})`;
 
-    // Update Pair Details
     document.getElementById("boxCiIndex").innerText = `Coeff C[${data.pair.index_i}]`;
     document.getElementById("boxCiFreq").innerText = `Freq: ${data.pair.freq_i_hz} Hz`;
     document.getElementById("boxCiOrig").innerText = data.pair.orig_a_mag.toFixed(5);
@@ -227,118 +411,141 @@ async function inspectFrame(idx) {
     document.getElementById("boxCjOrig").innerText = data.pair.orig_b_mag.toFixed(5);
     document.getElementById("boxCjMod").innerText = data.pair.wm_b_mag.toFixed(5);
 
-    // Update Math Box
-    document.getElementById("mathBitVal").innerText = data.pair.target_bit;
-    document.getElementById("mathConf").innerText = data.pair.confidence.toFixed(5);
-
-    const mathExp = document.getElementById("mathExplanation");
     const b = data.pair.target_bit;
     const i = data.pair.index_i;
     const j = data.pair.index_j;
-
-    mathExp.innerHTML = `
+    document.getElementById("mathExplanation").innerHTML = `
       <strong>Embedding Rule for Bit ${b}:</strong><br>
       Enforce condition: <code>|C[${b === 1 ? i : j}]| &ge; |C[${b === 1 ? j : i}]| + &Delta;&middot;max(|C[${i}]|, |C[${j}]|)</code>.<br>
       Symmetric shift applied while preserving original coefficient signs.<br>
       <strong>Blind Extraction:</strong> <code>|C[${i}]'| ${data.pair.wm_a_mag > data.pair.wm_b_mag ? ">" : "<"} |C[${j}]'| &rArr; Bit ${data.pair.extracted_bit}</code> (Margin Confidence: <code>${data.pair.confidence.toFixed(5)}</code>).
     `;
 
-    // Render DCT Spectrum on Canvas
-    updateDctChart(data);
-
+    updateChartOrCanvas(dctChart, "dctChart", data.indices, data.dct_orig, data.dct_wm);
   } catch (err) {
     console.error("Frame inspection failed:", err);
   }
 }
 
-function initDctChart() {
-  const ctx = document.getElementById("dctChart").getContext("2d");
+function createLineChart(canvasId, includeOriginal) {
+  if (typeof Chart === "undefined") return null;
+  const ctx = document.getElementById(canvasId).getContext("2d");
+  const datasets = [];
+  if (includeOriginal) {
+    datasets.push({
+      label: "Original |C[k]|",
+      data: [],
+      borderColor: "#94a3b8",
+      borderWidth: 1.2,
+      pointRadius: 0,
+      fill: false,
+      tension: 0.1,
+    });
+  }
+  datasets.push({
+    label: "Watermarked |C'[k]|",
+    data: [],
+    borderColor: "#2563eb",
+    borderWidth: 1.5,
+    pointRadius: 0,
+    fill: false,
+    tension: 0.1,
+  });
 
-  dctChart = new Chart(ctx, {
+  return new Chart(ctx, {
     type: "line",
-    data: {
-      labels: [],
-      datasets: [
-        {
-          label: "Original |C[k]|",
-          data: [],
-          borderColor: "#94a3b8",
-          borderWidth: 1.2,
-          pointRadius: 0,
-          fill: false,
-          tension: 0.1,
-        },
-        {
-          label: "Watermarked |C'[k]|",
-          data: [],
-          borderColor: "#2563eb",
-          borderWidth: 1.5,
-          pointRadius: 0,
-          fill: false,
-          tension: 0.1,
-        }
-      ]
-    },
+    data: { labels: [], datasets },
     options: {
       responsive: true,
       maintainAspectRatio: false,
-      animation: { duration: 250 },
+      animation: { duration: 200 },
       scales: {
         x: {
-          title: { display: true, text: "DCT-II Coefficient Index (k)", font: { size: 11, family: "Inter" } },
-          grid: { color: "#f1f5f9" }
+          title: { display: true, text: "DCT-II Coefficient Index (k)", font: { size: 11 } },
+          grid: { color: "#f1f5f9" },
         },
         y: {
-          title: { display: true, text: "Magnitude |C[k]|", font: { size: 11, family: "Inter" } },
-          grid: { color: "#f1f5f9" }
-        }
+          title: { display: true, text: "Magnitude |C[k]|", font: { size: 11 } },
+          grid: { color: "#f1f5f9" },
+        },
       },
       plugins: {
-        legend: {
-          position: "top",
-          labels: { font: { size: 11, family: "Inter" }, boxWidth: 12 }
-        }
-      }
-    }
+        legend: { position: "top", labels: { font: { size: 11 }, boxWidth: 12 } },
+      },
+    },
   });
 }
 
-function updateDctChart(data) {
-  if (!dctChart) return;
-
-  dctChart.data.labels = data.indices;
-  dctChart.data.datasets[0].data = data.dct_orig;
-  dctChart.data.datasets[1].data = data.dct_wm;
-  dctChart.update();
+function initDctChart() {
+  dctChart = createLineChart("dctChart", true);
 }
 
-async function applyAttack(type, params) {
-  document.querySelectorAll(".attack-btn").forEach(b => b.classList.remove("active"));
-  event.currentTarget.classList.add("active");
+function initDecoderDctChart() {
+  decDctChart = createLineChart("decDctChart", false);
+}
+
+function updateChartOrCanvas(chartObj, canvasId, labels, origSeries, wmSeries) {
+  if (chartObj) {
+    chartObj.data.labels = labels;
+    if (origSeries && chartObj.data.datasets.length === 2) {
+      chartObj.data.datasets[0].data = origSeries;
+      chartObj.data.datasets[1].data = wmSeries;
+    } else {
+      chartObj.data.datasets[0].data = wmSeries;
+    }
+    chartObj.update();
+    return;
+  }
+
+  // Offline canvas fallback if CDN Chart.js is unavailable on isolated Wi-Fi
+  const canvas = document.getElementById(canvasId);
+  const ctx = canvas.getContext("2d");
+  canvas.width = canvas.clientWidth || 600;
+  canvas.height = canvas.clientHeight || 260;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  const maxVal = Math.max(1e-6, ...wmSeries, ...(origSeries || [0]));
+  const drawSeries = (vals, color) => {
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    vals.forEach((v, i) => {
+      const x = (i / Math.max(1, vals.length - 1)) * canvas.width;
+      const y = canvas.height - (v / maxVal) * (canvas.height - 20) - 10;
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+  };
+  if (origSeries) drawSeries(origSeries, "#94a3b8");
+  drawSeries(wmSeries, "#2563eb");
+}
+
+async function applyAttack(type, params, btnEl) {
+  document.querySelectorAll(".attack-btn").forEach((b) => b.classList.remove("active"));
+  if (btnEl) btnEl.classList.add("active");
 
   try {
     const res = await fetch("/api/attack", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ type, ...params })
+      body: JSON.stringify({ type, ...params }),
     });
     const data = await res.json();
-
     if (data.error) {
       alert("Attack error: " + data.error);
       return;
     }
 
-    // Update HUD metrics
     document.getElementById("valBer").innerText = data.ber.toFixed(4);
     const wrongBits = Math.round(data.ber * data.bits.length);
     document.getElementById("subBer").innerText = `${wrongBits} / ${data.bits.length} incorrect bits recovered`;
     document.getElementById("valNc").innerText = (data.nc >= 0 ? "+" : "") + data.nc.toFixed(4);
     document.getElementById("valSnr").innerText = data.snr_db > 100 ? "> 99 dB" : `${data.snr_db.toFixed(2)} dB`;
-
     document.getElementById("activeAttackBadge").innerText = data.attack_description;
 
-    // Show attacked audio player
     if (type !== "none") {
       const pAtkWrap = document.getElementById("playerAttackedWrap");
       const pAtk = document.getElementById("playerAttacked");
@@ -346,42 +553,305 @@ async function applyAttack(type, params) {
       pAtk.src = `/audio/attacked?t=${Date.now()}`;
     }
 
-    // Update chip status in 32-bit register
     data.bits.forEach((b, idx) => {
-      const chip = document.getElementById(`bitChip_${idx}`);
+      const chip = document.getElementById(`registerGrid_chip_${idx}`);
       if (chip) {
         chip.className = `bit-chip ${b.matched ? "matched" : "mismatched"} ${idx === activeFrameIndex ? "selected" : ""}`;
         chip.querySelector(".bit-chip-val").innerText = b.extracted_bit;
       }
     });
-
   } catch (err) {
     console.error("Attack simulation failed:", err);
   }
 }
 
 // --------------------------------------------------------------------------
-// Real-Time Microphone Web Audio API Pipeline
+// 2-PC Wi-Fi Connection, Transfer & Blind Decoder Controls
 // --------------------------------------------------------------------------
+
+function fillLoopbackUrl() {
+  const url = `http://127.0.0.1:${localPort || "5000"}`;
+  document.getElementById("inputPeerUrl").value = url;
+  connectToPeer();
+}
+
+async function connectToPeer() {
+  const peerUrl = document.getElementById("inputPeerUrl").value.trim();
+  const statusEl = document.getElementById("peerTransferStatus");
+  const badge = document.getElementById("senderConnBadge");
+  const btn = document.getElementById("btnConnectPeer");
+
+  statusEl.style.display = "block";
+  statusEl.className = "transfer-status";
+  statusEl.innerText = `Checking Wi-Fi connection to ${peerUrl || "..."}...`;
+  btn.disabled = true;
+
+  try {
+    const res = await fetch("/api/connect-peer", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ peer_url: peerUrl }),
+    });
+    const data = await res.json();
+    if (res.ok && data.status === "connected") {
+      localStorage.setItem("wm_peer_url", data.peer_url);
+      badge.innerText = `Connected: ${data.receiver_hostname}`;
+      badge.classList.add("active");
+      statusEl.className = "transfer-status ok";
+      statusEl.innerText = `Paired with Receiver PC "${data.receiver_hostname}" (${data.peer_url}) at ${data.paired_at}. Ready to send watermarked audio.`;
+    } else {
+      badge.innerText = "Connection Failed";
+      badge.classList.remove("active");
+      statusEl.className = "transfer-status err";
+      statusEl.innerText = data.error || "Could not connect to Receiver PC.";
+    }
+  } catch (err) {
+    badge.innerText = "Connection Failed";
+    badge.classList.remove("active");
+    statusEl.className = "transfer-status err";
+    statusEl.innerText = "Network error while checking Receiver PC.";
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function sendToPeer() {
+  const peerUrl = document.getElementById("inputPeerUrl").value.trim();
+  const useAttacked = document.getElementById("chkSendAttacked").checked;
+  const statusEl = document.getElementById("peerTransferStatus");
+  const btn = document.getElementById("btnSendPeer");
+
+  statusEl.style.display = "block";
+  statusEl.className = "transfer-status";
+  statusEl.innerText = "Sending watermarked WAV over Wi-Fi...";
+  btn.disabled = true;
+
+  try {
+    const res = await fetch("/api/send-to-peer", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ peer_url: peerUrl, use_attacked: useAttacked }),
+    });
+    const data = await res.json();
+    if (res.ok && data.status === "sent") {
+      const kb = (data.bytes_sent / 1024).toFixed(1);
+      statusEl.className = "transfer-status ok";
+      statusEl.innerText = `Sent ${kb} KB watermarked WAV to ${data.peer_url}. Receiver confirmed at ${data.receiver_response.received_at}. (Zero original audio or key sent.)`;
+    } else {
+      statusEl.className = "transfer-status err";
+      statusEl.innerText = data.error || "Transfer failed.";
+    }
+  } catch (err) {
+    statusEl.className = "transfer-status err";
+    statusEl.innerText = "Network error while sending to Receiver PC.";
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function handleDecoderUpload(event) {
+  const file = event.target.files[0];
+  if (!file) return;
+
+  const formData = new FormData();
+  formData.append("file", file);
+  formData.append("key", document.getElementById("decKey").value);
+  formData.append("frame_size", document.getElementById("decFrameSize").value);
+  formData.append("n_bits", document.getElementById("decNBits").value);
+  formData.append("reference_payload", document.getElementById("decRefPayload").value.trim());
+
+  await submitBlindDecodeRequest("/api/blind-decode", { method: "POST", body: formData });
+}
+
+async function runBlindDecode() {
+  const payload = {
+    key: document.getElementById("decKey").value,
+    frame_size: parseInt(document.getElementById("decFrameSize").value, 10),
+    n_bits: parseInt(document.getElementById("decNBits").value, 10),
+    reference_payload: document.getElementById("decRefPayload").value.trim(),
+  };
+
+  await submitBlindDecodeRequest("/api/blind-decode", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+async function submitBlindDecodeRequest(url, options) {
+  const btn = document.getElementById("btnBlindDecode");
+  btn.disabled = true;
+  btn.innerText = "Decoding...";
+
+  try {
+    const res = await fetch(url, options);
+    const data = await res.json();
+    if (data.error) {
+      alert("Blind Decode Error: " + data.error);
+      return;
+    }
+
+    document.getElementById("decoderResultCard").style.display = "block";
+    document.getElementById("decoderInspectorGrid").style.display = "grid";
+
+    document.getElementById("decMetaSubtitle").innerText =
+      `Source: ${data.filename} (${data.sender_name}, ${data.duration_s}s) · Extracted blindly at ${data.received_at}`;
+    document.getElementById("decExtractedString").innerText = data.extracted_payload;
+    document.getElementById("decMeanConf").innerText = data.mean_confidence.toFixed(5);
+    document.getElementById("decErasures").innerText = `${data.n_erasures} / ${data.n_bits}`;
+    document.getElementById("decBer").innerText = data.eval_ber !== null ? data.eval_ber.toFixed(4) : "N/A";
+    document.getElementById("decNc").innerText = data.eval_nc !== null ? (data.eval_nc >= 0 ? "+" : "") + data.eval_nc.toFixed(4) : "N/A";
+
+    const player = document.getElementById("playerReceived");
+    player.src = `/audio/received?t=${Date.now()}`;
+
+    renderRegisterGrid("decRegisterGrid", data.bit_cards, inspectDecoderFrame, decActiveFrameIndex);
+    const firstActive = data.bit_cards.length > 1 && data.bit_cards[0].confidence === 0 ? 1 : 0;
+    inspectDecoderFrame(firstActive);
+  } catch (err) {
+    console.error("Blind decode failed:", err);
+  } finally {
+    btn.disabled = false;
+    btn.innerText = "Blindly Extract";
+  }
+}
+
+async function inspectDecoderFrame(idx) {
+  decActiveFrameIndex = idx;
+  document.querySelectorAll("#decRegisterGrid .bit-chip").forEach((el, i) => {
+    el.classList.toggle("selected", i === idx);
+  });
+
+  try {
+    const res = await fetch(`/api/decoder-frame-details/${idx}`);
+    const data = await res.json();
+    if (data.error) return;
+
+    document.getElementById("decDctSubtitle").innerText =
+      `Frame ${idx} · ${data.time_start_s}s - ${data.time_end_s}s · Blind Extraction (No Original Audio)`;
+    document.getElementById("decPairSubtitle").innerText =
+      `Frame ${idx} · Key-Derived Pair: (${data.pair.index_i}, ${data.pair.index_j})`;
+
+    document.getElementById("decBoxCiIndex").innerText = `Coeff C[${data.pair.index_i}]`;
+    document.getElementById("decBoxCiFreq").innerText = `Freq: ${data.pair.freq_i_hz} Hz`;
+    document.getElementById("decBoxCiMod").innerText = data.pair.wm_a_mag.toFixed(5);
+
+    document.getElementById("decBoxCjIndex").innerText = `Coeff C[${data.pair.index_j}]`;
+    document.getElementById("decBoxCjFreq").innerText = `Freq: ${data.pair.freq_j_hz} Hz`;
+    document.getElementById("decBoxCjMod").innerText = data.pair.wm_b_mag.toFixed(5);
+
+    const i = data.pair.index_i;
+    const j = data.pair.index_j;
+    document.getElementById("decMathExplanation").innerHTML = `
+      <strong>Blind Decision Rule:</strong><br>
+      Compare <code>|C'[${i}]| = ${data.pair.wm_a_mag.toFixed(5)}</code> vs <code>|C'[${j}]| = ${data.pair.wm_b_mag.toFixed(5)}</code>.<br>
+      Since <code>|C'[${i}]| ${data.pair.wm_a_mag > data.pair.wm_b_mag ? ">" : "&le;"} |C'[${j}]|</code> &rArr; Extracted <strong>Bit ${data.pair.extracted_bit}</strong> (Confidence: <code>${data.pair.confidence.toFixed(5)}</code>).
+    `;
+
+    updateChartOrCanvas(decDctChart, "decDctChart", data.indices, null, data.dct_wm);
+  } catch (err) {
+    console.error("Decoder frame inspection failed:", err);
+  }
+}
+
+// --------------------------------------------------------------------------
+// PC Microphone Capture & Real-Time DCT Probe
+// --------------------------------------------------------------------------
+
+async function toggleMicRecording() {
+  const btn = document.getElementById("btnMicRecord");
+  const statusEl = document.getElementById("micRecordStatus");
+
+  if (!isMicRecording) {
+    if (isMicRunning) stopMicrophone();
+    recordedChunks = [];
+    await startMicrophone(true);
+    isMicRecording = true;
+    btn.innerText = "Stop & Load Clip into Encoder";
+    btn.style.backgroundColor = "#dc2626";
+    statusEl.innerText = "Recording at 44.1 kHz... speak or play music for at least 2.5 seconds, then click Stop.";
+  } else {
+    isMicRecording = false;
+    stopMicrophone();
+    btn.innerText = "Record Mic Clip (for Watermarking)";
+    btn.style.backgroundColor = "";
+
+    const totalLen = recordedChunks.reduce((acc, c) => acc + c.length, 0);
+    if (totalLen < 2048) {
+      statusEl.innerText = "Recording too short. Please record for at least 2 seconds.";
+      return;
+    }
+
+    const merged = new Float32Array(totalLen);
+    let offset = 0;
+    for (const chunk of recordedChunks) {
+      merged.set(chunk, offset);
+      offset += chunk.length;
+    }
+
+    const wavBlob = encodePcm16Wav(merged, recordSampleRate);
+    const filename = `mic_capture_${Date.now()}.wav`;
+    const formData = new FormData();
+    formData.append("file", wavBlob, filename);
+    formData.append("trim_silence", "true");
+
+    statusEl.innerText = "Uploading & trimming leading silence...";
+    const res = await fetch("/api/upload", { method: "POST", body: formData });
+    const data = await res.json();
+    if (data.status === "success") {
+      await loadPresets();
+      document.getElementById("selectAudio").value = data.filename;
+      statusEl.innerText = `Saved ${data.filename} (${data.duration_s}s). Running encoder...`;
+      switchTab("workbench");
+      await runPipeline();
+    } else {
+      statusEl.innerText = "Upload error: " + (data.error || "Unknown error");
+    }
+  }
+}
+
+function encodePcm16Wav(samples, sampleRate) {
+  const buffer = new ArrayBuffer(44 + samples.length * 2);
+  const view = new DataView(buffer);
+
+  const writeString = (offset, str) => {
+    for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
+  };
+
+  writeString(0, "RIFF");
+  view.setUint32(4, 36 + samples.length * 2, true);
+  writeString(8, "WAVE");
+  writeString(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // Mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeString(36, "data");
+  view.setUint32(40, samples.length * 2, true);
+
+  let pos = 44;
+  for (let i = 0; i < samples.length; i++, pos += 2) {
+    const s = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(pos, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+  }
+  return new Blob([buffer], { type: "audio/wav" });
+}
 
 async function toggleMicrophone() {
   const btn = document.getElementById("btnMicToggle");
 
   if (isMicRunning) {
     stopMicrophone();
-    btn.innerHTML = `
-      <svg width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M12 1a3 3 0 00-3 3v8a3 3 0 006 0V4a3 3 0 00-3-3z"></path></svg>
-      Start Microphone Stream
-    `;
-    btn.classList.remove("active");
+    btn.innerText = "Start Live DCT Probe Only";
   } else {
     try {
-      await startMicrophone();
-      btn.innerHTML = `
-        <svg width="16" height="16" fill="currentColor" viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16"></rect><rect x="14" y="4" width="4" height="16"></rect></svg>
-        Stop Microphone Stream
-      `;
+      await startMicrophone(false);
+      btn.innerText = "Stop Live DCT Probe";
       btn.style.backgroundColor = "#dc2626";
+      btn.style.color = "#ffffff";
     } catch (err) {
       console.error("Microphone access failed:", err);
       alert("Microphone access failed: " + err.message);
@@ -389,15 +859,14 @@ async function toggleMicrophone() {
   }
 }
 
-async function startMicrophone() {
+async function startMicrophone(captureChunks) {
   audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 44100 });
+  recordSampleRate = audioCtx.sampleRate;
   micStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
 
   micSource = audioCtx.createMediaStreamSource(micStream);
   analyserNode = audioCtx.createAnalyser();
   analyserNode.fftSize = 2048;
-
-  // Use ScriptProcessor for 2048-sample chunk streaming
   scriptNode = audioCtx.createScriptProcessor(2048, 1, 1);
 
   micSource.connect(analyserNode);
@@ -406,11 +875,12 @@ async function startMicrophone() {
 
   let lastSendTime = 0;
 
-  scriptNode.onaudioprocess = async (e) => {
+  scriptNode.onaudioprocess = (e) => {
     const input = e.inputBuffer.getChannelData(0);
+    if (captureChunks && isMicRecording) {
+      recordedChunks.push(new Float32Array(input));
+    }
     const now = Date.now();
-
-    // Send chunk to backend every ~200ms
     if (now - lastSendTime > 200) {
       lastSendTime = now;
       sendMicChunkToBackend(Array.from(input));
@@ -425,11 +895,13 @@ function stopMicrophone() {
   if (scriptNode) scriptNode.disconnect();
   if (analyserNode) analyserNode.disconnect();
   if (micSource) micSource.disconnect();
-  if (micStream) micStream.getTracks().forEach(t => t.stop());
+  if (micStream) micStream.getTracks().forEach((t) => t.stop());
   if (audioCtx) audioCtx.close();
 
   isMicRunning = false;
-  document.getElementById("btnMicToggle").style.backgroundColor = "";
+  const probeBtn = document.getElementById("btnMicToggle");
+  probeBtn.style.backgroundColor = "";
+  probeBtn.style.color = "";
 }
 
 function drawMicOscilloscope() {
@@ -455,10 +927,8 @@ function drawMicOscilloscope() {
   for (let i = 0; i < bufferLength; i++) {
     const v = dataArray[i] / 128.0;
     const y = (v * canvas.height) / 2;
-
     if (i === 0) ctx.moveTo(x, y);
     else ctx.lineTo(x, y);
-
     x += sliceWidth;
   }
 
@@ -473,7 +943,7 @@ async function sendMicChunkToBackend(samples) {
     const res = await fetch("/api/live-mic-chunk", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ samples })
+      body: JSON.stringify({ samples }),
     });
     const data = await res.json();
 

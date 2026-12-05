@@ -176,8 +176,10 @@ def mp3_compress(
 
     if ffmpeg_path is None:
         ffmpeg_path = shutil.which("ffmpeg")
+    elif not os.path.isfile(ffmpeg_path):
+        ffmpeg_path = shutil.which(ffmpeg_path)
 
-    if ffmpeg_path is None:
+    if not ffmpeg_path:
         return None, "SKIPPED: FFmpeg not found in PATH. Install FFmpeg to run MP3 attack."
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -200,7 +202,7 @@ def mp3_compress(
                 encode_cmd, check=True,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
-        except subprocess.CalledProcessError as e:
+        except (subprocess.CalledProcessError, OSError) as e:
             return None, f"SKIPPED: FFmpeg MP3 encode failed: {e}"
 
         # Decode back to WAV

@@ -2,25 +2,31 @@
 app.py — Flask & WebSocket Server for DCT Blind Audio Watermarking Dashboard.
 
 Features:
-  - Audio file processing (WAV, MP3 conversion)
+  - Audio file processing (WAV, MP3 conversion) with real 16-bit PCM reload verification
   - Interactive frame-by-frame DCT spectrum & coefficient pair visualization
-  - Real-time 32-bit watermark register with BER / NC / SNR telemetry
   - Live attack simulator (AWGN, Gain, Resampling)
-  - Real-time browser microphone streaming & blind watermark extraction
+  - PC Microphone recording (WAV capture with automatic leading-silence trimming)
+  - 2-PC Wi-Fi mode:
+      * PC #1 (Encoder): Embeds watermark and sends ONLY watermarked.wav + framing params over HTTP
+      * PC #2 (Blind Decoder): Receives watermarked.wav over Wi-Fi (or manual upload) and
+        blindly recovers the payload using only its local shared key (no original audio)
 """
 
 from __future__ import annotations
 
+import argparse
+from datetime import datetime
 import io
 import os
+import socket
 import sys
-import tempfile
-from typing import Dict, Any, List
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
+import requests
 import soundfile as sf
 from flask import Flask, jsonify, render_template, request, send_file
-from flask_socketio import SocketIO, emit
+from flask_socketio import SocketIO
 
 # Ensure src/ is in python path
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -28,21 +34,23 @@ SRC_DIR = os.path.join(ROOT_DIR, "src")
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
-from audio_watermarking.audio_io import load_wav, save_wav, AudioFormatError
-from audio_watermarking.framing import split_frames, reconstruct
-from audio_watermarking.transforms import dct2, idct2
-from audio_watermarking.key_sequence import generate_pairs
-from audio_watermarking.embedder import embed_payload, embed_bit_in_frame
-from audio_watermarking.extractor import extract_payload, extract_bit_from_frame
-from audio_watermarking.metrics import snr_db, ber, normalized_correlation
+from audio_watermarking.audio_io import AudioFormatError, generate_test_tone, load_wav, save_wav
 from audio_watermarking.attacks import awgn, gain_change, resample_roundtrip
+from audio_watermarking.embedder import embed_payload
+from audio_watermarking.extractor import extract_bit_from_frame, extract_payload
+from audio_watermarking.framing import reconstruct, split_frames
+from audio_watermarking.key_sequence import KeySequenceError, generate_pairs
+from audio_watermarking.metrics import ber, normalized_correlation, snr_db
+from audio_watermarking.transforms import dct2
 
 app = Flask(
     __name__,
     template_folder="templates",
-    static_folder="static"
+    static_folder="static",
 )
-app.config["SECRET_KEY"] = "audio-watermark-secret-key-2026"
+app.config["SECRET_KEY"] = os.environ.get(
+    "FLASK_SECRET_KEY", "audio-watermark-dashboard-local-session"
+)
 socketio = SocketIO(app, cors_allowed_origins="*")
 
 INPUT_DIR = os.path.join(ROOT_DIR, "data", "input")
@@ -50,7 +58,7 @@ OUTPUT_DIR = os.path.join(ROOT_DIR, "data", "output")
 os.makedirs(INPUT_DIR, exist_ok=True)
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
-# In-memory session state for active audio analysis
+# In-memory session state for active encoder workbench
 active_session: Dict[str, Any] = {
     "original_samples": None,
     "watermarked_samples": None,
@@ -71,22 +79,67 @@ active_session: Dict[str, Any] = {
     "filename": "music.wav",
 }
 
+# In-memory session state for PC #2 blind receiver / decoder
+received_session: Dict[str, Any] = {
+    "has_file": False,
+    "wav_path": None,
+    "filename": None,
+    "sender_name": None,
+    "received_at": None,
+    "duration_s": 0.0,
+    "frame_size": 2048,
+    "band_low": 8,
+    "band_high": 512,
+    "n_bits": 32,
+    "frames": [],
+    "pairs": [],
+    "extract_report": None,
+    "event_counter": 0,
+    "paired_sender_name": None,
+    "paired_at": None,
+    "pair_counter": 0,
+}
 
-def sanitize_audio_to_mono44k(data: np.ndarray, sr: int, target_sr: int = 44100) -> np.ndarray:
+
+def ensure_default_audio() -> None:
+    """Create a default synthetic WAV on fresh clones if data/input/ has no audio files."""
+    os.makedirs(INPUT_DIR, exist_ok=True)
+    existing = [f for f in os.listdir(INPUT_DIR) if f.endswith((".wav", ".mp3"))]
+    if not existing:
+        tone = generate_test_tone(duration_s=5.0, sample_rate=44100, amplitude=0.4)
+        save_wav(os.path.join(INPUT_DIR, "test_tone.wav"), tone, 44100)
+
+
+def get_lan_ip() -> str:
+    """Best-effort detection of this machine's LAN IPv4 address for Wi-Fi pairing."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.settimeout(0.2)
+        sock.connect(("8.8.8.8", 80))
+        ip = sock.getsockname()[0]
+        return ip
+    except OSError:
+        return "127.0.0.1"
+    finally:
+        sock.close()
+
+
+def sanitize_audio_to_mono44k(
+    data: np.ndarray, sr: int, target_sr: int = 44100
+) -> np.ndarray:
     """Convert any audio array into float64 mono 44.1 kHz."""
     if data.ndim > 1:
         data = data.mean(axis=1)
 
     data = data.astype(np.float64)
 
-    # Resample if needed
-    if sr != target_sr:
-        from scipy.signal import resample_poly
+    if sr != target_sr and len(data) > 0:
         from math import gcd
+        from scipy.signal import resample_poly
+
         g = gcd(sr, target_sr)
         data = resample_poly(data, target_sr // g, sr // g)
 
-    # Normalize if peak exceeds 0.99
     peak = np.max(np.abs(data)) if len(data) > 0 else 0.0
     if peak > 0.99:
         data = data / peak * 0.95
@@ -94,14 +147,81 @@ def sanitize_audio_to_mono44k(data: np.ndarray, sr: int, target_sr: int = 44100)
     return data
 
 
+def trim_leading_trailing_silence(
+    samples: np.ndarray,
+    sr: int = 44100,
+    window_ms: int = 25,
+    min_duration_s: float = 2.0,
+) -> np.ndarray:
+    """
+    Trim leading/trailing room silence from microphone captures so the first
+    32 watermarked frames land on active speech/music rather than dead air.
+    """
+    if len(samples) == 0:
+        return samples
+
+    win = max(1, int(sr * window_ms / 1000))
+    n_wins = len(samples) // win
+    if n_wins < 4:
+        return samples
+
+    trimmed_view = samples[: n_wins * win].reshape(n_wins, win)
+    rms_per_win = np.sqrt(np.mean(trimmed_view ** 2, axis=1))
+    peak_rms = float(np.max(rms_per_win))
+    if peak_rms <= 1e-6:
+        return samples
+
+    thresh = max(0.002, peak_rms * 0.05)
+    active = np.where(rms_per_win >= thresh)[0]
+    if len(active) == 0:
+        return samples
+
+    start_idx = max(0, int(active[0]) * win)
+    end_idx = min(len(samples), (int(active[-1]) + 1) * win)
+    min_samples = int(min_duration_s * sr)
+    if end_idx - start_idx < min_samples:
+        # Keep enough audio from start_idx so payload still fits if recording is long enough
+        end_idx = min(len(samples), start_idx + min_samples)
+        if end_idx - start_idx < min_samples and len(samples) >= min_samples:
+            start_idx = 0
+            end_idx = len(samples)
+
+    return samples[start_idx:end_idx]
+
+
+def _validate_binary_payload(payload_str: str) -> Tuple[Optional[List[int]], Optional[str]]:
+    """Validate that payload is a non-empty binary string of 0s and 1s."""
+    cleaned = (payload_str or "").strip()
+    if not cleaned:
+        return None, "Payload cannot be empty."
+    if any(c not in ("0", "1") for c in cleaned):
+        return None, "Payload must contain only binary characters ('0' and '1')."
+    return [int(c) for c in cleaned], None
+
+
 @app.route("/")
 def index():
     return render_template("index.html")
 
 
+@app.route("/api/network-info", methods=["GET"])
+def network_info():
+    """Return local LAN IP and port so the user knows this PC's Wi-Fi endpoint."""
+    lan_ip = get_lan_ip()
+    host_header = request.host
+    port = host_header.split(":")[1] if ":" in host_header else "5000"
+    return jsonify({
+        "lan_ip": lan_ip,
+        "port": port,
+        "receiver_url": f"http://{lan_ip}:{port}",
+        "hostname": socket.gethostname(),
+    })
+
+
 @app.route("/api/presets", methods=["GET"])
 def get_presets():
-    """List available audio files in data/input."""
+    """List available audio files in data/input (generating a tone on fresh clones)."""
+    ensure_default_audio()
     presets = []
     if os.path.exists(INPUT_DIR):
         for f in os.listdir(INPUT_DIR):
@@ -112,69 +232,80 @@ def get_presets():
 
 @app.route("/api/process", methods=["POST"])
 def process_audio():
-    """Run full watermarking pipeline (framing, DCT, embedding, blind extraction)."""
+    """Run full watermarking pipeline (framing, DCT, embed, 16-bit WAV reload, blind extract)."""
     data = request.json or {}
     filename = data.get("filename", "music.wav")
-    key = data.get("key", active_session["key"])
-    payload_str = data.get("payload", active_session["payload_str"]).strip()
+    key = str(data.get("key", active_session["key"]))
+    payload_str = str(data.get("payload", active_session["payload_str"])).strip()
     delta = float(data.get("delta", 0.1))
     distortion_limit = float(data.get("distortion_limit", 50.0))
     frame_size = int(data.get("frame_size", 2048))
     band_low = int(data.get("band_low", 8))
     band_high = int(data.get("band_high", 512))
 
-    filepath = os.path.join(INPUT_DIR, filename)
+    if not key:
+        return jsonify({"error": "PRNG Shared Key cannot be empty."}), 400
+
+    payload_bits, err = _validate_binary_payload(payload_str)
+    if err:
+        return jsonify({"error": err}), 400
+    assert payload_bits is not None
+    n_bits = len(payload_bits)
+
+    filepath = os.path.join(INPUT_DIR, os.path.basename(filename))
     if not os.path.exists(filepath):
-        # Fallback to test_tone or any available file
         avail = [f for f in os.listdir(INPUT_DIR) if f.endswith((".wav", ".mp3"))]
         if not avail:
             return jsonify({"error": f"No audio files found in {INPUT_DIR}"}), 404
         filename = avail[0]
         filepath = os.path.join(INPUT_DIR, filename)
 
-    # Load and standardize audio
     raw_samples, sr = sf.read(filepath, dtype="float64")
     samples = sanitize_audio_to_mono44k(raw_samples, sr, 44100)
 
-    payload_bits = [int(b) for b in payload_str if b in ("0", "1")]
-    n_bits = len(payload_bits)
+    try:
+        frames, orig_len = split_frames(samples, frame_size)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
 
-    # Frame split
-    frames, orig_len = split_frames(samples, frame_size)
     if len(frames) < n_bits:
         return jsonify({
-            "error": f"Audio has only {len(frames)} frames; need at least {n_bits} frames for payload."
+            "error": (
+                f"Audio has only {len(frames)} frames ({len(samples)/44100:.2f}s); "
+                f"need at least {n_bits} frames for {n_bits}-bit payload."
+            )
         }), 400
 
-    # Key sequence PRNG pairs
-    pairs = generate_pairs(key, n_bits, frame_size, band_low, band_high)
+    try:
+        pairs = generate_pairs(key, n_bits, frame_size, band_low, band_high)
+    except KeySequenceError as exc:
+        return jsonify({"error": str(exc)}), 400
 
-    # DCT & Embed
     wm_frames, embed_rep = embed_payload(
         frames, pairs, payload_bits, delta=delta, max_distortion_limit=distortion_limit
     )
 
-    # Reconstruct watermarked audio & save for browser streaming
     wm_samples = reconstruct(wm_frames, orig_len)
     wm_path = os.path.join(OUTPUT_DIR, "dashboard_watermarked.wav")
-    save_wav(wm_path, wm_samples, 44100)
+    clip_count = save_wav(wm_path, wm_samples, 44100)
 
-    # Also save the clean standardized original for A/B listening
     orig_path = os.path.join(OUTPUT_DIR, "dashboard_original.wav")
     save_wav(orig_path, samples, 44100)
 
-    # Blind Extraction (from watermarked audio without original)
-    extract_rep = extract_payload(wm_frames, pairs, n_bits, confidence_threshold=0.0)
+    # Reload from actual 16-bit PCM WAV so extraction reflects real WAV quantisation
+    reloaded_wm, _, _ = load_wav(wm_path, expected_sr=44100)
+    reloaded_frames, _ = split_frames(reloaded_wm, frame_size)
 
-    # Metrics
-    current_snr = snr_db(samples, wm_samples)
-    current_ber = ber(payload_str, extract_rep.payload_str())
-    current_nc = normalized_correlation(payload_str, extract_rep.payload_str())
+    extract_rep = extract_payload(reloaded_frames, pairs, n_bits, confidence_threshold=0.0)
+    erasure_mask = [br.is_erasure for br in extract_rep.bit_results]
 
-    # Update active session state
+    current_snr = snr_db(samples, reloaded_wm)
+    current_ber = ber(payload_bits, extract_rep.payload, erasure_mask=erasure_mask)
+    current_nc = normalized_correlation(payload_bits, extract_rep.payload)
+
     active_session.update({
         "original_samples": samples,
-        "watermarked_samples": wm_samples,
+        "watermarked_samples": reloaded_wm,
         "attacked_samples": None,
         "sample_rate": 44100,
         "key": key,
@@ -186,13 +317,12 @@ def process_audio():
         "band_high": band_high,
         "pairs": pairs,
         "orig_frames": frames,
-        "wm_frames": wm_frames,
+        "wm_frames": reloaded_frames,
         "embed_report": embed_rep,
         "extract_report": extract_rep,
         "filename": filename,
     })
 
-    # Prepare per-bit summary cards for frontend
     bit_cards = []
     for i in range(n_bits):
         res = extract_rep.bit_results[i]
@@ -205,7 +335,7 @@ def process_audio():
             "pair": list(pairs[i]),
             "embedded": bool(emb_res.embedded),
             "skip_reason": emb_res.skip_reason,
-            "matched": bool(payload_bits[i] == res.bit),
+            "matched": bool(payload_bits[i] == res.bit and not res.is_erasure),
         })
 
     return jsonify({
@@ -216,6 +346,7 @@ def process_audio():
         "n_bits": n_bits,
         "embedded_count": embed_rep.n_embedded,
         "skipped_count": embed_rep.n_skipped,
+        "clip_count": clip_count,
         "extracted_payload": extract_rep.payload_str(),
         "snr_db": round(float(current_snr), 2) if not np.isinf(current_snr) else 999.0,
         "ber": round(float(current_ber), 4),
@@ -224,28 +355,26 @@ def process_audio():
     })
 
 
-@app.route("/api/frame-details/<int:idx>", methods=["GET"])
-def get_frame_details(idx: int):
-    """Return DCT spectra and detailed pair data for a single frame."""
-    if idx < 0 or idx >= len(active_session["orig_frames"]):
-        return jsonify({"error": "Invalid frame index"}), 400
+def _build_frame_spectrum_payload(
+    idx: int,
+    orig_frame: Optional[np.ndarray],
+    wm_frame: np.ndarray,
+    pair: Optional[Tuple[int, int]],
+    frame_size: int,
+    band_low: int,
+    band_high: int,
+    target_bit: Optional[int] = None,
+    emb_res: Any = None,
+    ext_res: Any = None,
+) -> Dict[str, Any]:
+    """Serialize DCT spectrum and pair metrics for charting."""
+    c_wm = dct2(wm_frame)
+    c_orig = dct2(orig_frame) if orig_frame is not None else None
 
-    orig_f = active_session["orig_frames"][idx]
-    wm_f = active_session["wm_frames"][idx]
-
-    c_orig = dct2(orig_f)
-    c_wm = dct2(wm_f)
-
-    pair = active_session["pairs"][idx] if idx < len(active_session["pairs"]) else None
-    target_bit = int(active_session["payload_str"][idx]) if idx < len(active_session["payload_str"]) else None
-    emb_res = active_session["embed_report"].frame_results[idx] if active_session["embed_report"] and idx < len(active_session["embed_report"].frame_results) else None
-    ext_res = active_session["extract_report"].bit_results[idx] if active_session["extract_report"] and idx < len(active_session["extract_report"].bit_results) else None
-
-    # Downsample full 2048 DCT bins for crisp web plotting (subsample 4x -> 512 points)
     downsample_factor = 2
-    dct_orig_sub = np.abs(c_orig[::downsample_factor]).tolist()
     dct_wm_sub = np.abs(c_wm[::downsample_factor]).tolist()
-    indices_sub = list(range(0, len(c_orig), downsample_factor))
+    dct_orig_sub = np.abs(c_orig[::downsample_factor]).tolist() if c_orig is not None else None
+    indices_sub = list(range(0, len(c_wm), downsample_factor))
 
     pair_data = None
     if pair:
@@ -253,10 +382,10 @@ def get_frame_details(idx: int):
         pair_data = {
             "index_i": int(i),
             "index_j": int(j),
-            "freq_i_hz": round(i * 44100 / (2 * active_session["frame_size"]), 1),
-            "freq_j_hz": round(j * 44100 / (2 * active_session["frame_size"]), 1),
-            "orig_a_mag": round(float(abs(c_orig[i])), 5),
-            "orig_b_mag": round(float(abs(c_orig[j])), 5),
+            "freq_i_hz": round(i * 44100 / (2 * frame_size), 1),
+            "freq_j_hz": round(j * 44100 / (2 * frame_size), 1),
+            "orig_a_mag": round(float(abs(c_orig[i])), 5) if c_orig is not None else None,
+            "orig_b_mag": round(float(abs(c_orig[j])), 5) if c_orig is not None else None,
             "wm_a_mag": round(float(abs(c_wm[i])), 5),
             "wm_b_mag": round(float(abs(c_wm[j])), 5),
             "target_bit": target_bit,
@@ -266,18 +395,59 @@ def get_frame_details(idx: int):
             "skip_reason": emb_res.skip_reason if emb_res else None,
         }
 
-    return jsonify({
+    return {
         "frame_index": idx,
-        "time_start_s": round(idx * active_session["frame_size"] / 44100.0, 3),
-        "time_end_s": round((idx + 1) * active_session["frame_size"] / 44100.0, 3),
-        "frame_size": active_session["frame_size"],
-        "band_low": active_session["band_low"],
-        "band_high": active_session["band_high"],
+        "time_start_s": round(idx * frame_size / 44100.0, 3),
+        "time_end_s": round((idx + 1) * frame_size / 44100.0, 3),
+        "frame_size": frame_size,
+        "band_low": band_low,
+        "band_high": band_high,
         "pair": pair_data,
         "dct_orig": dct_orig_sub,
         "dct_wm": dct_wm_sub,
         "indices": indices_sub,
-    })
+    }
+
+
+@app.route("/api/frame-details/<int:idx>", methods=["GET"])
+def get_frame_details(idx: int):
+    """Return DCT spectra and detailed pair data for a single encoder frame."""
+    if idx < 0 or idx >= len(active_session["orig_frames"]):
+        return jsonify({"error": "Invalid frame index"}), 400
+
+    pair = active_session["pairs"][idx] if idx < len(active_session["pairs"]) else None
+    target_bit = (
+        int(active_session["payload_str"][idx])
+        if idx < len(active_session["payload_str"])
+        else None
+    )
+    emb_res = (
+        active_session["embed_report"].frame_results[idx]
+        if active_session["embed_report"]
+        and idx < len(active_session["embed_report"].frame_results)
+        else None
+    )
+    ext_res = (
+        active_session["extract_report"].bit_results[idx]
+        if active_session["extract_report"]
+        and idx < len(active_session["extract_report"].bit_results)
+        else None
+    )
+
+    return jsonify(
+        _build_frame_spectrum_payload(
+            idx=idx,
+            orig_frame=active_session["orig_frames"][idx],
+            wm_frame=active_session["wm_frames"][idx],
+            pair=pair,
+            frame_size=active_session["frame_size"],
+            band_low=active_session["band_low"],
+            band_high=active_session["band_high"],
+            target_bit=target_bit,
+            emb_res=emb_res,
+            ext_res=ext_res,
+        )
+    )
 
 
 @app.route("/api/attack", methods=["POST"])
@@ -290,7 +460,6 @@ def apply_attack():
     attack_type = data.get("type", "none")
     wm_samples = active_session["watermarked_samples"].copy()
     orig_samples = active_session["original_samples"]
-    orig_len = len(wm_samples)
 
     if attack_type == "awgn":
         snr_target = float(data.get("snr_db", 30.0))
@@ -310,30 +479,31 @@ def apply_attack():
 
     attacked_path = os.path.join(OUTPUT_DIR, "dashboard_attacked.wav")
     save_wav(attacked_path, attacked, 44100)
-    active_session["attacked_samples"] = attacked
+    reloaded_atk, _, _ = load_wav(attacked_path, expected_sr=44100)
+    active_session["attacked_samples"] = reloaded_atk
 
-    # Split attacked audio and blindly extract
-    atk_frames, _ = split_frames(attacked, active_session["frame_size"])
-    n_bits = len(active_session["payload_str"])
+    atk_frames, _ = split_frames(reloaded_atk, active_session["frame_size"])
+    payload_bits = [int(b) for b in active_session["payload_str"]]
+    n_bits = len(payload_bits)
     pairs = active_session["pairs"]
 
     extract_rep = extract_payload(atk_frames, pairs, n_bits, confidence_threshold=0.0)
+    erasure_mask = [br.is_erasure for br in extract_rep.bit_results]
 
-    new_ber = ber(active_session["payload_str"], extract_rep.payload_str())
-    new_nc = normalized_correlation(active_session["payload_str"], extract_rep.payload_str())
-    new_snr = snr_db(orig_samples, attacked)
+    new_ber = ber(payload_bits, extract_rep.payload, erasure_mask=erasure_mask)
+    new_nc = normalized_correlation(payload_bits, extract_rep.payload)
+    new_snr = snr_db(orig_samples, reloaded_atk)
 
-    # Per-bit recovery status under attack
     updated_bits = []
     for i in range(n_bits):
         res = extract_rep.bit_results[i]
-        tgt = int(active_session["payload_str"][i])
+        tgt = payload_bits[i]
         updated_bits.append({
             "index": i,
             "target_bit": tgt,
             "extracted_bit": res.bit,
             "confidence": round(float(res.confidence), 5),
-            "matched": bool(tgt == res.bit),
+            "matched": bool(tgt == res.bit and not res.is_erasure),
         })
 
     return jsonify({
@@ -349,47 +519,449 @@ def apply_attack():
 
 @app.route("/api/upload", methods=["POST"])
 def upload_audio():
-    """Upload custom audio file and convert to mono 44.1 kHz WAV."""
+    """Upload custom audio file (or mic recording) and convert to mono 44.1 kHz WAV."""
     if "file" not in request.files:
         return jsonify({"error": "No file uploaded"}), 400
 
     file = request.files["file"]
-    if file.filename == "":
+    if not file.filename:
         return jsonify({"error": "Empty filename"}), 400
 
-    safe_name = "uploaded_" + os.path.basename(file.filename).replace(" ", "_")
+    trim_silence_flag = str(request.form.get("trim_silence", "false")).lower() == "true"
+
+    base = os.path.basename(file.filename).replace(" ", "_")
+    stem, _ = os.path.splitext(base)
+    prefix = "mic_" if trim_silence_flag and not stem.startswith("mic_") else "uploaded_"
+    if stem.startswith("mic_") or stem.startswith("uploaded_"):
+        prefix = ""
+    safe_name = f"{prefix}{stem}.wav"
     target_path = os.path.join(INPUT_DIR, safe_name)
 
-    # Read uploaded stream with soundfile
     file_bytes = io.BytesIO(file.read())
     try:
         raw_samples, sr = sf.read(file_bytes, dtype="float64")
-    except Exception as e:
-        return jsonify({"error": f"Failed to decode audio: {str(e)}"}), 400
+    except Exception as exc:
+        return jsonify({"error": f"Failed to decode audio: {str(exc)}"}), 400
 
     mono_44k = sanitize_audio_to_mono44k(raw_samples, sr, 44100)
+    if trim_silence_flag:
+        mono_44k = trim_leading_trailing_silence(mono_44k, sr=44100, min_duration_s=2.0)
+
     save_wav(target_path, mono_44k, 44100)
 
     return jsonify({
         "status": "success",
         "filename": safe_name,
         "duration_s": round(len(mono_44k) / 44100.0, 2),
+        "trimmed_silence": trim_silence_flag,
     })
+
+
+# --------------------------------------------------------------------------
+# 2-PC Wi-Fi Pairing, Transfer & Blind Decoder Endpoints
+# --------------------------------------------------------------------------
+
+@app.route("/api/ping", methods=["GET"])
+def ping_receiver():
+    """Lightweight reachability check for 2-PC Wi-Fi pairing."""
+    lan_ip = get_lan_ip()
+    host_header = request.host
+    port = host_header.split(":")[1] if ":" in host_header else "5000"
+    return jsonify({
+        "status": "ready",
+        "hostname": socket.gethostname(),
+        "lan_ip": lan_ip,
+        "port": port,
+    })
+
+
+@app.route("/api/pair", methods=["POST"])
+def pair_with_sender():
+    """Register an incoming Sender PC connection on this Receiver dashboard."""
+    data = request.json or {}
+    sender_name = str(data.get("sender_name", request.remote_addr or "Sender PC")).strip()
+    paired_at = datetime.now().strftime("%H:%M:%S")
+    received_session["paired_sender_name"] = sender_name
+    received_session["paired_at"] = paired_at
+    received_session["pair_counter"] += 1
+
+    pair_payload = {
+        "status": "paired",
+        "sender_name": sender_name,
+        "receiver_hostname": socket.gethostname(),
+        "receiver_ip": get_lan_ip(),
+        "paired_at": paired_at,
+        "pair_counter": received_session["pair_counter"],
+    }
+    socketio.emit("peer_paired", pair_payload)
+    return jsonify(pair_payload)
+
+
+@app.route("/api/connect-peer", methods=["POST"])
+def connect_peer():
+    """Verify Wi-Fi reachability of Receiver PC and register pairing."""
+    data = request.json or {}
+    peer_url = str(data.get("peer_url", "")).strip().rstrip("/")
+
+    if not peer_url or not peer_url.startswith(("http://", "https://")):
+        return jsonify({
+            "error": "Enter a valid Receiver PC URL starting with http:// (e.g. http://192.168.1.25:5000)."
+        }), 400
+
+    try:
+        ping_resp = requests.get(f"{peer_url}/api/ping", timeout=5)
+        if ping_resp.status_code >= 400:
+            return jsonify({"error": f"Receiver PC returned HTTP {ping_resp.status_code}"}), 502
+        ping_data = ping_resp.json()
+
+        pair_resp = requests.post(
+            f"{peer_url}/api/pair",
+            json={"sender_name": socket.gethostname()},
+            timeout=5,
+        )
+        pair_data = pair_resp.json() if pair_resp.status_code < 400 else {}
+    except requests.exceptions.RequestException as exc:
+        return jsonify({
+            "error": (
+                f"Cannot reach {peer_url}. Ensure both PCs are on the same Wi-Fi/hotspot "
+                f"and allow Python through Windows Firewall on port 5000. ({exc})"
+            )
+        }), 502
+
+    return jsonify({
+        "status": "connected",
+        "peer_url": peer_url,
+        "receiver_hostname": ping_data.get("hostname", "Receiver PC"),
+        "receiver_ip": ping_data.get("lan_ip", ""),
+        "paired_at": pair_data.get("paired_at", datetime.now().strftime("%H:%M:%S")),
+    })
+
+
+@app.route("/api/send-to-peer", methods=["POST"])
+def send_to_peer():
+    """
+    PC #1 -> PC #2 over Wi-Fi:
+    Sends ONLY the watermarked WAV file and public framing metadata
+    (frame_size, band_low, band_high, n_bits). NEVER sends original audio,
+    secret key, or payload bits.
+    """
+    data = request.json or {}
+    peer_url = str(data.get("peer_url", "")).strip().rstrip("/")
+    use_attacked = bool(data.get("use_attacked", False))
+
+    if not peer_url or not peer_url.startswith(("http://", "https://")):
+        return jsonify({
+            "error": "Enter a valid Receiver PC URL starting with http:// (e.g. http://192.168.1.25:5000)."
+        }), 400
+
+    wav_path = os.path.join(
+        OUTPUT_DIR,
+        "dashboard_attacked.wav" if use_attacked else "dashboard_watermarked.wav",
+    )
+    if not os.path.exists(wav_path):
+        return jsonify({"error": "No watermarked audio ready. Click 'Embed & Extract' first."}), 400
+
+    target_endpoint = f"{peer_url}/api/receive-watermarked"
+    n_bits = len(active_session.get("payload_str", "")) or 32
+
+    try:
+        with open(wav_path, "rb") as f:
+            files = {"file": ("watermarked_transfer.wav", f, "audio/wav")}
+            form_data = {
+                "frame_size": str(active_session["frame_size"]),
+                "band_low": str(active_session["band_low"]),
+                "band_high": str(active_session["band_high"]),
+                "n_bits": str(n_bits),
+                "sender_name": socket.gethostname(),
+            }
+            resp = requests.post(target_endpoint, files=files, data=form_data, timeout=15)
+    except requests.exceptions.RequestException as exc:
+        return jsonify({
+            "error": f"Could not reach Receiver PC at {peer_url}: {str(exc)}"
+        }), 502
+
+    if resp.status_code >= 400:
+        try:
+            err_msg = resp.json().get("error", resp.text)
+        except Exception:
+            err_msg = resp.text
+        return jsonify({"error": f"Receiver PC rejected transfer: {err_msg}"}), resp.status_code
+
+    return jsonify({
+        "status": "sent",
+        "peer_url": peer_url,
+        "bytes_sent": os.path.getsize(wav_path),
+        "receiver_response": resp.json(),
+    })
+
+
+@app.route("/api/receive-watermarked", methods=["POST"])
+def receive_watermarked():
+    """
+    PC #2 Receiver Endpoint:
+    Accepts ONLY a watermarked WAV file + public framing params from PC #1.
+    Saves it and notifies connected browser tabs on PC #2 via Socket.IO.
+    """
+    if "file" not in request.files:
+        return jsonify({"error": "No watermarked WAV file provided."}), 400
+
+    file = request.files["file"]
+    if not file.filename:
+        return jsonify({"error": "Empty filename."}), 400
+
+    frame_size = int(request.form.get("frame_size", 2048))
+    band_low = int(request.form.get("band_low", 8))
+    band_high = int(request.form.get("band_high", 512))
+    n_bits = int(request.form.get("n_bits", 32))
+    sender_name = str(request.form.get("sender_name", request.remote_addr or "Peer PC"))
+
+    raw_bytes = file.read()
+    recv_path = os.path.join(OUTPUT_DIR, "received_watermarked.wav")
+    with open(recv_path, "wb") as out_f:
+        out_f.write(raw_bytes)
+
+    try:
+        samples, sr, meta = load_wav(recv_path, expected_sr=44100, expected_channels=1)
+    except AudioFormatError as exc:
+        return jsonify({"error": f"Invalid WAV format received: {str(exc)}"}), 400
+
+    frames, _ = split_frames(samples, frame_size)
+    received_at = datetime.now().strftime("%H:%M:%S")
+
+    received_session.update({
+        "has_file": True,
+        "wav_path": recv_path,
+        "filename": os.path.basename(file.filename),
+        "sender_name": sender_name,
+        "received_at": received_at,
+        "duration_s": round(meta.duration_s, 2),
+        "frame_size": frame_size,
+        "band_low": band_low,
+        "band_high": band_high,
+        "n_bits": n_bits,
+        "frames": frames,
+        "pairs": [],
+        "extract_report": None,
+        "event_counter": received_session["event_counter"] + 1,
+    })
+
+    event_payload = {
+        "has_file": True,
+        "filename": received_session["filename"],
+        "sender_name": sender_name,
+        "received_at": received_at,
+        "duration_s": received_session["duration_s"],
+        "frame_size": frame_size,
+        "band_low": band_low,
+        "band_high": band_high,
+        "n_bits": n_bits,
+        "bytes_received": len(raw_bytes),
+        "event_counter": received_session["event_counter"],
+    }
+    socketio.emit("watermarked_received", event_payload)
+
+    return jsonify({"status": "received", **event_payload})
+
+
+@app.route("/api/received-latest", methods=["GET"])
+def get_received_latest():
+    """Return metadata for the latest received watermarked WAV and paired sender status."""
+    return jsonify({
+        "has_file": received_session["has_file"],
+        "filename": received_session["filename"],
+        "sender_name": received_session["sender_name"],
+        "received_at": received_session["received_at"],
+        "duration_s": received_session["duration_s"],
+        "frame_size": received_session["frame_size"],
+        "band_low": received_session["band_low"],
+        "band_high": received_session["band_high"],
+        "n_bits": received_session["n_bits"],
+        "event_counter": received_session["event_counter"],
+        "paired_sender_name": received_session["paired_sender_name"],
+        "paired_at": received_session["paired_at"],
+        "pair_counter": received_session["pair_counter"],
+    })
+
+
+@app.route("/api/blind-decode", methods=["POST"])
+def blind_decode():
+    """
+    PC #2 Blind Decoder:
+    Extracts watermark strictly from the received/uploaded watermarked WAV + shared key.
+    Zero access to original audio. An optional reference_payload may be passed
+    strictly for post-hoc BER/NC verification in demos.
+    """
+    key = ""
+    frame_size = received_session["frame_size"]
+    band_low = received_session["band_low"]
+    band_high = received_session["band_high"]
+    n_bits = received_session["n_bits"]
+    conf_thresh = 0.0
+    reference_payload = ""
+
+    if request.files and "file" in request.files and request.files["file"].filename:
+        up_file = request.files["file"]
+        key = str(request.form.get("key", "")).strip()
+        frame_size = int(request.form.get("frame_size", 2048))
+        band_low = int(request.form.get("band_low", 8))
+        band_high = int(request.form.get("band_high", 512))
+        n_bits = int(request.form.get("n_bits", 32))
+        conf_thresh = float(request.form.get("confidence_threshold", 0.0))
+        reference_payload = str(request.form.get("reference_payload", "")).strip()
+
+        recv_path = os.path.join(OUTPUT_DIR, "received_watermarked.wav")
+        raw_bytes = up_file.read()
+        with open(recv_path, "wb") as out_f:
+            out_f.write(raw_bytes)
+
+        try:
+            samples, _, meta = load_wav(recv_path, expected_sr=44100, expected_channels=1)
+        except AudioFormatError as exc:
+            return jsonify({"error": f"WAV validation failed: {str(exc)}"}), 400
+
+        frames, _ = split_frames(samples, frame_size)
+        received_session.update({
+            "has_file": True,
+            "wav_path": recv_path,
+            "filename": os.path.basename(up_file.filename),
+            "sender_name": "Manual File Upload",
+            "received_at": datetime.now().strftime("%H:%M:%S"),
+            "duration_s": round(meta.duration_s, 2),
+            "frame_size": frame_size,
+            "band_low": band_low,
+            "band_high": band_high,
+            "n_bits": n_bits,
+            "frames": frames,
+        })
+    else:
+        data = request.json or {}
+        key = str(data.get("key", "")).strip()
+        frame_size = int(data.get("frame_size", received_session["frame_size"]))
+        band_low = int(data.get("band_low", received_session["band_low"]))
+        band_high = int(data.get("band_high", received_session["band_high"]))
+        n_bits = int(data.get("n_bits", received_session["n_bits"]))
+        conf_thresh = float(data.get("confidence_threshold", 0.0))
+        reference_payload = str(data.get("reference_payload", "")).strip()
+
+        if not received_session["has_file"] or not received_session["wav_path"]:
+            return jsonify({
+                "error": "No received watermarked WAV yet. Send one from PC #1 or upload a WAV."
+            }), 400
+
+        samples, _, _ = load_wav(received_session["wav_path"], expected_sr=44100, expected_channels=1)
+        frames, _ = split_frames(samples, frame_size)
+        received_session["frames"] = frames
+        received_session["frame_size"] = frame_size
+        received_session["band_low"] = band_low
+        received_session["band_high"] = band_high
+        received_session["n_bits"] = n_bits
+
+    if not key:
+        return jsonify({"error": "Enter the Shared Key to decode."}), 400
+
+    if len(frames) < n_bits:
+        return jsonify({
+            "error": f"Audio has only {len(frames)} frames; need at least {n_bits}."
+        }), 400
+
+    try:
+        pairs = generate_pairs(key, n_bits, frame_size, band_low, band_high)
+    except KeySequenceError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    extract_rep = extract_payload(frames, pairs, n_bits, confidence_threshold=conf_thresh)
+    received_session["pairs"] = pairs
+    received_session["extract_report"] = extract_rep
+
+    ref_bits = None
+    eval_ber = None
+    eval_nc = None
+    if reference_payload:
+        ref_bits, err = _validate_binary_payload(reference_payload)
+        if err:
+            return jsonify({"error": f"Reference payload error: {err}"}), 400
+        assert ref_bits is not None
+        if len(ref_bits) != n_bits:
+            return jsonify({
+                "error": f"Reference payload length ({len(ref_bits)}) does not match n_bits ({n_bits})."
+            }), 400
+        erasure_mask = [br.is_erasure for br in extract_rep.bit_results]
+        eval_ber = round(float(ber(ref_bits, extract_rep.payload, erasure_mask=erasure_mask)), 4)
+        eval_nc = round(float(normalized_correlation(ref_bits, extract_rep.payload)), 4)
+
+    mean_conf = float(np.mean([br.confidence for br in extract_rep.bit_results])) if extract_rep.bit_results else 0.0
+
+    bit_cards = []
+    for i, br in enumerate(extract_rep.bit_results):
+        matched = None
+        if ref_bits is not None:
+            matched = bool(ref_bits[i] == br.bit and not br.is_erasure)
+        bit_cards.append({
+            "index": i,
+            "extracted_bit": br.bit,
+            "confidence": round(float(br.confidence), 5),
+            "is_erasure": bool(br.is_erasure),
+            "pair": list(pairs[i]),
+            "matched": matched,
+        })
+
+    return jsonify({
+        "status": "decoded",
+        "filename": received_session["filename"],
+        "sender_name": received_session["sender_name"],
+        "received_at": received_session["received_at"],
+        "duration_s": received_session["duration_s"],
+        "n_bits": n_bits,
+        "n_erasures": extract_rep.n_erasures,
+        "extracted_payload": extract_rep.payload_str(),
+        "mean_confidence": round(mean_conf, 5),
+        "eval_ber": eval_ber,
+        "eval_nc": eval_nc,
+        "bit_cards": bit_cards,
+    })
+
+
+@app.route("/api/decoder-frame-details/<int:idx>", methods=["GET"])
+def get_decoder_frame_details(idx: int):
+    """Return blind DCT spectrum and pair info for a received frame (no original audio)."""
+    if not received_session["frames"] or idx < 0 or idx >= len(received_session["frames"]):
+        return jsonify({"error": "Invalid or unavailable received frame index."}), 400
+
+    pair = received_session["pairs"][idx] if idx < len(received_session["pairs"]) else None
+    ext_res = (
+        received_session["extract_report"].bit_results[idx]
+        if received_session["extract_report"]
+        and idx < len(received_session["extract_report"].bit_results)
+        else None
+    )
+
+    return jsonify(
+        _build_frame_spectrum_payload(
+            idx=idx,
+            orig_frame=None,
+            wm_frame=received_session["frames"][idx],
+            pair=pair,
+            frame_size=received_session["frame_size"],
+            band_low=received_session["band_low"],
+            band_high=received_session["band_high"],
+            target_bit=None,
+            emb_res=None,
+            ext_res=ext_res,
+        )
+    )
 
 
 @app.route("/audio/<which>", methods=["GET"])
 def stream_audio(which: str):
     """Serve audio files for browser HTML5 playback."""
-    if which == "original":
-        path = os.path.join(OUTPUT_DIR, "dashboard_original.wav")
-    elif which == "watermarked":
-        path = os.path.join(OUTPUT_DIR, "dashboard_watermarked.wav")
-    elif which == "attacked":
-        path = os.path.join(OUTPUT_DIR, "dashboard_attacked.wav")
-    else:
-        return "Audio not found", 404
-
-    if not os.path.exists(path):
+    mapping = {
+        "original": os.path.join(OUTPUT_DIR, "dashboard_original.wav"),
+        "watermarked": os.path.join(OUTPUT_DIR, "dashboard_watermarked.wav"),
+        "attacked": os.path.join(OUTPUT_DIR, "dashboard_attacked.wav"),
+        "received": os.path.join(OUTPUT_DIR, "received_watermarked.wav"),
+    }
+    path = mapping.get(which)
+    if not path or not os.path.exists(path):
         return "Audio not found", 404
 
     return send_file(path, mimetype="audio/wav")
@@ -405,15 +977,10 @@ def process_live_mic():
 
     samples = np.array(samples_list[:2048], dtype=np.float64)
     rms = float(np.sqrt(np.mean(samples ** 2)))
-
-    # Compute DCT-II of this live frame
     coeffs = dct2(samples)
 
-    # Test extraction against current active key sequence
     key = active_session.get("key", "secret-demo-key-2026")
     pairs = generate_pairs(key, 32, 2048, 8, 512)
-
-    # Extract bit 0 as a live probe
     probe_pair = pairs[0]
     bit_res = extract_bit_from_frame(coeffs, probe_pair, frame_idx=0)
 
@@ -429,8 +996,20 @@ def process_live_mic():
 
 
 if __name__ == "__main__":
-    print("\n" + "=" * 60)
-    print("🎧 Starting Audio Watermarking Visualizer Workbench")
-    print("👉 Open in your browser: http://127.0.0.1:5000")
-    print("=" * 60 + "\n")
-    socketio.run(app, host="127.0.0.1", port=5000, debug=False)
+    parser = argparse.ArgumentParser(description="DCT Blind Audio Watermarking Dashboard")
+    parser.add_argument(
+        "--host",
+        default="0.0.0.0",
+        help="Bind host (0.0.0.0 allows Wi-Fi peer connections; 127.0.0.1 is local only)",
+    )
+    parser.add_argument("--port", type=int, default=5000, help="HTTP port (default: 5000)")
+    cli_args = parser.parse_args()
+
+    lan_ip = get_lan_ip()
+    print("\n" + "=" * 64)
+    print("Audio Watermarking Workbench & 2-PC Wi-Fi Server")
+    print(f"  Local browser (use for mic & local control): http://127.0.0.1:{cli_args.port}")
+    if cli_args.host == "0.0.0.0":
+        print(f"  Wi-Fi Receiver URL (paste into PC #1):       http://{lan_ip}:{cli_args.port}")
+    print("=" * 64 + "\n")
+    socketio.run(app, host=cli_args.host, port=cli_args.port, debug=False)

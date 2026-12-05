@@ -97,6 +97,14 @@ def embed_bit_in_frame(
     a_mag = abs(a_raw)
     b_mag = abs(b_raw)
 
+    if a_mag <= _EPSILON and b_mag <= _EPSILON:
+        return coeffs, EmbedResult(
+            bit=bit,
+            embedded=False,
+            skip_reason="Silence/near-zero coefficient pair; skipped.",
+            distortion=0.0,
+        )
+
     # Reference magnitude for scaling delta
     ref_mag = max(a_mag, b_mag, _EPSILON)
     required_gap = delta * ref_mag

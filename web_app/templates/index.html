@@ -6,11 +6,12 @@
   <title>DCT Blind Audio Watermarking Lab</title>
   <link rel="stylesheet" href="/static/css/dashboard.css">
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+  <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
 </head>
 <body>
 
   <div class="app-container">
-    
+
     <!-- Top Header Bar -->
     <header class="app-header">
       <div class="brand-section">
@@ -22,36 +23,59 @@
           </svg>
           DCT Blind Audio Watermarking Laboratory
         </h1>
-        <p>Pairwise Magnitude Modulation in the Discrete Cosine Transform Domain · Phase 1 Implementation</p>
+        <p>Pairwise Magnitude Modulation in the DCT-II Domain &middot; 2-PC Wi-Fi &amp; Blind Extraction Workbench</p>
       </div>
 
       <div class="header-badges">
         <span class="badge active" id="badgeSampleRate">44,100 Hz Mono</span>
         <span class="badge" id="badgeFrame">N = 2048 Samples</span>
-        <span class="badge" id="badgePayload">32-Bit Payload</span>
+        <span class="badge" id="badgeLanUrl" title="Use this URL on another PC on the same Wi-Fi">Wi-Fi: Detecting...</span>
       </div>
     </header>
 
+    <!-- 3-Mode Machine Role Bar -->
+    <section class="role-bar">
+      <div class="role-info">
+        <span class="role-label">Machine Role</span>
+        <span class="role-desc" id="roleDesc">Test Mode: run both Sender &amp; Receiver on this PC</span>
+      </div>
+      <div class="role-segmented" role="group" aria-label="Machine Role Selector">
+        <button class="role-btn" id="roleBtnSender" onclick="setRoleMode('sender')">
+          Sender (PC #1)
+        </button>
+        <button class="role-btn" id="roleBtnReceiver" onclick="setRoleMode('receiver')">
+          Receiver (PC #2)
+        </button>
+        <button class="role-btn active" id="roleBtnTest" onclick="setRoleMode('test')">
+          Test Mode (Same PC)
+        </button>
+      </div>
+    </section>
+
     <!-- Navigation Tabs -->
-    <div class="nav-tabs">
+    <div class="nav-tabs" id="navTabsBar">
       <button class="tab-btn active" id="tabWorkbench" onclick="switchTab('workbench')">
         <svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"></path></svg>
-        Audio File Workbench & Inspector
+        PC #1 &middot; Encoder Workbench
+      </button>
+      <button class="tab-btn" id="tabDecoder" onclick="switchTab('decoder')">
+        <svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
+        PC #2 &middot; Blind Decoder (Wi-Fi / File)
+        <span class="pill-dot" id="receiverNotifyDot" style="display: none;"></span>
       </button>
       <button class="tab-btn" id="tabMic" onclick="switchTab('mic')">
         <svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M12 1a3 3 0 00-3 3v8a3 3 0 006 0V4a3 3 0 00-3-3z"></path><path d="M19 10v2a7 7 0 01-14 0v-2"></path><line x1="12" y1="19" x2="12" y2="23"></line><line x1="8" y1="23" x2="16" y2="23"></line></svg>
-        Live Real-Time Microphone Detector
+        PC Microphone Capture &amp; Probe
       </button>
     </div>
 
-    <!-- TAB 1: WORKBENCH -->
+    <!-- TAB 1: PC #1 ENCODER WORKBENCH -->
     <div id="viewWorkbench">
 
       <!-- Control Ribbon Card -->
       <section class="card">
         <div class="control-panel">
-          
-          <!-- Top Row: Audio Input & Watermark ID -->
+
           <div class="control-row-1">
             <!-- Audio File Selector -->
             <div class="form-group">
@@ -62,7 +86,7 @@
                   <option value="test_tone.wav">test_tone.wav (Synthetic Tone)</option>
                 </select>
                 <button class="btn-secondary" onclick="document.getElementById('fileUploadInput').click()" title="Upload any WAV or MP3">
-                  Upload Custom
+                  Upload Audio
                 </button>
                 <input type="file" id="fileUploadInput" style="display: none;" accept="audio/*" onchange="handleFileUpload(event)">
               </div>
@@ -73,12 +97,11 @@
               <label for="inputPayload">Watermark Binary ID (32 Bits)</label>
               <div style="display: flex; gap: 8px;">
                 <input type="text" id="inputPayload" class="form-control" value="10110010011010011100101000110101" maxlength="32" style="letter-spacing: 0.06em;">
-                <button class="btn-secondary" onclick="randomizePayload()" title="Generate random 32-bit ID">🎲 Random</button>
+                <button class="btn-secondary" onclick="randomizePayload()" title="Generate random 32-bit ID">Random</button>
               </div>
             </div>
           </div>
 
-          <!-- Bottom Row: Key, Delta Slider, and Embed Button -->
           <div class="control-row-2">
             <!-- Secret Key -->
             <div class="form-group">
@@ -90,7 +113,7 @@
             <div class="form-group">
               <label for="sliderDelta">Strength (&Delta; Margin)</label>
               <div class="slider-container">
-                <input type="range" id="sliderDelta" min="0.02" max="0.40" step="0.02" value="0.10" oninput="document.getElementById('valDelta').innerText = this.value">
+                <input type="range" id="sliderDelta" min="0.02" max="0.40" step="0.02" value="0.10" oninput="document.getElementById('valDelta').innerText = parseFloat(this.value).toFixed(2)">
                 <span class="slider-val" id="valDelta">0.10</span>
               </div>
             </div>
@@ -99,7 +122,7 @@
             <div class="form-group" style="align-self: flex-end;">
               <button class="btn-primary" id="btnProcess" onclick="runPipeline()" style="white-space: nowrap; padding: 10px 24px;">
                 <svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
-                Embed & Extract
+                Embed &amp; Extract
               </button>
             </div>
           </div>
@@ -107,9 +130,38 @@
         </div>
       </section>
 
+      <!-- 2-PC Wi-Fi Transfer Bar -->
+      <section class="card wifi-transfer-card">
+        <div class="wifi-bar">
+          <div class="wifi-info">
+            <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+              <span class="wifi-title">2-PC Wi-Fi Connection (PC #1 &rarr; PC #2)</span>
+              <span class="badge" id="senderConnBadge">Not Paired</span>
+            </div>
+            <span class="wifi-sub">Connect to the Receiver PC first, then send <strong>only</strong> the watermarked WAV + framing size. Original audio, key, and payload stay private here.</span>
+          </div>
+          <div class="wifi-controls">
+            <input type="text" id="inputPeerUrl" class="form-control" placeholder="http://192.168.x.x:5000" style="min-width: 210px;">
+            <button class="btn-secondary" id="btnUseLoopback" onclick="fillLoopbackUrl()" title="Fill this PC's loopback URL for local testing">
+              Use Localhost
+            </button>
+            <button class="btn-secondary" id="btnConnectPeer" onclick="connectToPeer()">
+              Connect &amp; Pair
+            </button>
+            <label class="checkbox-label" title="Send the attacked WAV instead of the clean watermarked WAV">
+              <input type="checkbox" id="chkSendAttacked">
+              Send Attacked Copy
+            </label>
+            <button class="btn-accent" id="btnSendPeer" onclick="sendToPeer()" style="white-space: nowrap;">
+              Send to Receiver PC
+            </button>
+          </div>
+        </div>
+        <div id="peerTransferStatus" class="transfer-status" style="display: none;"></div>
+      </section>
+
       <!-- Metrics Telemetry HUD -->
       <section class="metrics-hud">
-        
         <div class="metric-tile">
           <div class="metric-header">
             <span class="metric-label">Bit Error Rate (BER)</span>
@@ -134,18 +186,17 @@
             <span class="metric-tag good" id="tagSnr">Pristine</span>
           </div>
           <div class="metric-value" id="valSnr">51.80 dB</div>
-          <div class="metric-sub">Exceeds 30 dB inaudibility threshold</div>
+          <div class="metric-sub">Measured after 16-bit PCM WAV save/reload</div>
         </div>
 
         <div class="metric-tile">
           <div class="metric-header">
-            <span class="metric-label">Capacity & Distortion</span>
+            <span class="metric-label">Capacity &amp; Distortion</span>
             <span class="metric-tag good" id="tagCapacity">100%</span>
           </div>
           <div class="metric-value" id="valCapacity">32 / 32</div>
           <div class="metric-sub" id="subCapacity">0 frames skipped by distortion limit</div>
         </div>
-
       </section>
 
       <!-- Audio Listening Bar -->
@@ -154,11 +205,11 @@
           <label>Original Audio:</label>
           <audio id="playerOriginal" controls src="/audio/original"></audio>
         </div>
-        <div class="audio-item" style="margin-left: 20px;">
+        <div class="audio-item">
           <label>Watermarked Audio:</label>
           <audio id="playerWatermarked" controls src="/audio/watermarked"></audio>
         </div>
-        <div class="audio-item" style="margin-left: 20px; display: none;" id="playerAttackedWrap">
+        <div class="audio-item" style="display: none;" id="playerAttackedWrap">
           <label style="color: var(--danger);">Attacked Audio:</label>
           <audio id="playerAttacked" controls src="/audio/attacked"></audio>
         </div>
@@ -174,23 +225,19 @@
             </h3>
             <p class="card-subtitle">Click any bit chip to inspect its DCT frequency spectrum, pair indices, and modulation margin</p>
           </div>
-          <span class="badge" id="activeFrameBadge">Selected: Frame 0 (Bit 0)</span>
+          <span class="badge" id="activeFrameBadge">Selected: Frame 1 (Bit 1)</span>
         </div>
 
-        <div class="register-grid" id="registerGrid">
-          <!-- Dynamically populated bit chips (0 to 31) -->
-        </div>
+        <div class="register-grid" id="registerGrid"></div>
       </section>
 
       <!-- Educational Core: DCT & Pair Inspector -->
       <div class="workbench-grid">
-        
-        <!-- Left: Frequency Spectrum Plot -->
         <section class="card" style="margin-bottom: 0;">
           <div class="card-title-bar">
             <div>
               <h3 class="card-title">DCT-II Frequency Spectrum</h3>
-              <p class="card-subtitle" id="dctSubtitle">Frame 0 · N=2048 samples · DC excluded (0..7) · Active Band [8..512]</p>
+              <p class="card-subtitle" id="dctSubtitle">Frame 1 &middot; N=2048 samples &middot; DC excluded (0..7) &middot; Active Band [8..512]</p>
             </div>
             <div style="display: flex; gap: 8px;">
               <span class="badge" style="color: var(--warning); border-color: var(--warning-border);">DC Protected</span>
@@ -203,16 +250,14 @@
           </div>
         </section>
 
-        <!-- Right: Mathematical Pair Inspector -->
         <section class="card" style="margin-bottom: 0;">
           <div class="card-title-bar">
             <div>
               <h3 class="card-title">Pairwise Magnitude Modulation</h3>
-              <p class="card-subtitle" id="pairSubtitle">Frame 0 · PRNG Derived Pair (i, j)</p>
+              <p class="card-subtitle" id="pairSubtitle">Frame 1 &middot; PRNG Derived Pair (i, j)</p>
             </div>
           </div>
 
-          <!-- Pair Hero Box -->
           <div class="pair-hero">
             <div class="pair-coeff-box">
               <span class="coeff-badge" id="boxCiIndex">Coeff C[i]</span>
@@ -233,7 +278,6 @@
             </div>
           </div>
 
-          <!-- Rule Explanation -->
           <div class="math-explanation" id="mathExplanation">
             <strong>Embedding Rule for Bit <span id="mathBitVal">1</span>:</strong><br>
             Enforce: <code>|C[i]| &ge; |C[j]| + &Delta;&middot;max(|C[i]|, |C[j]|)</code><br>
@@ -241,7 +285,6 @@
             Blind Extraction: <code>|C[i]| &gt; |C[j]| &rArr; Bit 1</code> (Confidence: <span id="mathConf">--</span>).
           </div>
         </section>
-
       </div>
 
       <!-- Robustness Attack Sandbox -->
@@ -250,7 +293,7 @@
           <div>
             <h3 class="card-title">
               <svg width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path></svg>
-              Robustness & Attack Sandbox
+              Robustness &amp; Attack Sandbox
             </h3>
             <p class="card-subtitle">Apply intentional audio distortions to test blind recovery resilience</p>
           </div>
@@ -258,22 +301,22 @@
         </div>
 
         <div class="attack-grid">
-          <button class="attack-btn active" onclick="applyAttack('none', {})">
+          <button class="attack-btn active" onclick="applyAttack('none', {}, this)">
             <span class="attack-name">Clean Baseline</span>
-            <span class="attack-desc">Unmodified watermarked audio</span>
+            <span class="attack-desc">Unmodified 16-bit watermarked WAV</span>
           </button>
 
-          <button class="attack-btn" onclick="applyAttack('awgn', { snr_db: 30 })">
+          <button class="attack-btn" onclick="applyAttack('awgn', { snr_db: 30 }, this)">
             <span class="attack-name">AWGN Noise (30 dB)</span>
             <span class="attack-desc">Additive White Gaussian Noise</span>
           </button>
 
-          <button class="attack-btn" onclick="applyAttack('gain', { gain_db: -3 })">
+          <button class="attack-btn" onclick="applyAttack('gain', { gain_db: -3 }, this)">
             <span class="attack-name">Gain Attenuation (-3 dB)</span>
-            <span class="attack-desc">Volume drop by 30%</span>
+            <span class="attack-desc">Volume drop by ~30%</span>
           </button>
 
-          <button class="attack-btn" onclick="applyAttack('resample', { target_sr: 22050 })">
+          <button class="attack-btn" onclick="applyAttack('resample', { target_sr: 22050 }, this)">
             <span class="attack-name">Resample (22.05 kHz)</span>
             <span class="attack-desc">Downsample to 22.05 kHz and back</span>
           </button>
@@ -282,28 +325,184 @@
 
     </div>
 
-    <!-- TAB 2: LIVE MICROPHONE DETECTOR -->
-    <div id="viewMic" style="display: none;">
-      <section class="card mic-section">
-        <h2 style="font-size: 18px; font-weight: 700; color: var(--text-main);">Real-Time Microphone Stream & Blind Detector</h2>
-        <p style="font-size: 13px; color: var(--text-muted); margin-top: 4px;">
-          Streams microphone audio directly via the browser Web Audio API, slices into 2048-sample frames, and tests DCT pairwise extraction live.
-        </p>
+    <!-- TAB 2: PC #2 BLIND DECODER (WI-FI RECEIVER / FILE) -->
+    <div id="viewDecoder" style="display: none;">
 
-        <div style="margin-top: 20px;">
-          <button class="btn-primary" id="btnMicToggle" onclick="toggleMicrophone()">
-            <svg width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M12 1a3 3 0 00-3 3v8a3 3 0 006 0V4a3 3 0 00-3-3z"></path></svg>
-            Start Microphone Stream
-          </button>
+      <!-- Receiver Banner -->
+      <section class="card">
+        <div class="receiver-header">
+          <div>
+            <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+              <h2 style="font-size: 17px; font-weight: 700; color: var(--text-main);">PC #2 Blind Decoder &amp; Wi-Fi Receiver</h2>
+              <span class="badge" id="receiverConnBadge">Waiting for Sender PC...</span>
+            </div>
+            <p style="font-size: 13px; color: var(--text-muted); margin-top: 4px;">
+              Operates <strong>strictly blindly</strong>: zero access to the original unwatermarked audio. Share this PC's URL with PC #1 (allow Python on port 5000 if Windows Firewall asks).
+            </p>
+          </div>
+          <div class="lan-box">
+            <span class="lan-box-label">Receiver URL (enter on PC #1)</span>
+            <div style="display: flex; gap: 6px; align-items: center;">
+              <code id="decoderLanUrl" style="font-size: 13px; font-weight: 700;">http://127.0.0.1:5000</code>
+              <button class="btn-secondary" id="btnCopyLan" onclick="copyLanUrl()" title="Copy URL">Copy</button>
+            </div>
+          </div>
         </div>
 
-        <!-- Oscilloscope Canvas -->
+        <div class="incoming-status-bar" id="incomingStatusBar">
+          <span id="incomingStatusText">Waiting for watermarked WAV from PC #1 over Wi-Fi, or upload a WAV manually below.</span>
+          <div style="display: flex; gap: 8px; align-items: center;">
+            <button class="btn-secondary" onclick="document.getElementById('decoderFileInput').click()">Upload Watermarked WAV</button>
+            <input type="file" id="decoderFileInput" style="display: none;" accept=".wav,audio/wav" onchange="handleDecoderUpload(event)">
+          </div>
+        </div>
+
+        <!-- Decoder Controls -->
+        <div class="decoder-controls">
+          <div class="form-group">
+            <label for="decKey">Shared Key (Must Match Encoder)</label>
+            <input type="text" id="decKey" class="form-control" value="secret-demo-key-2026">
+          </div>
+
+          <div class="form-group">
+            <label for="decFrameSize">Frame Size</label>
+            <select id="decFrameSize" class="form-control">
+              <option value="1024">1024 samples</option>
+              <option value="2048" selected>2048 samples</option>
+              <option value="4096">4096 samples</option>
+            </select>
+          </div>
+
+          <div class="form-group">
+            <label for="decNBits">Expected Bits</label>
+            <input type="number" id="decNBits" class="form-control" value="32" min="1" max="256">
+          </div>
+
+          <div class="form-group">
+            <label for="decRefPayload">Optional Ref ID (Eval Only)</label>
+            <input type="text" id="decRefPayload" class="form-control" placeholder="Leave blank for true blind decode">
+          </div>
+
+          <div class="form-group" style="align-self: flex-end;">
+            <button class="btn-primary" id="btnBlindDecode" onclick="runBlindDecode()" style="white-space: nowrap; padding: 10px 22px;">
+              Blindly Extract
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Blind Decode Result Card -->
+      <section class="card" id="decoderResultCard" style="display: none;">
+        <div class="card-title-bar">
+          <div>
+            <h3 class="card-title">Recovered Watermark Payload</h3>
+            <p class="card-subtitle" id="decMetaSubtitle">--</p>
+          </div>
+          <audio id="playerReceived" controls src="/audio/received" style="max-width: 340px;"></audio>
+        </div>
+
+        <div class="decoded-id-box">
+          <span class="decoded-label">EXTRACTED BINARY ID</span>
+          <div class="decoded-bits" id="decExtractedString">--------------------------------</div>
+        </div>
+
+        <div class="metrics-hud" style="margin-top: 16px; margin-bottom: 18px;">
+          <div class="metric-tile">
+            <div class="metric-header"><span class="metric-label">Mean Confidence</span></div>
+            <div class="metric-value" id="decMeanConf">--</div>
+            <div class="metric-sub">Average | |C[i]| - |C[j]| | margin</div>
+          </div>
+          <div class="metric-tile">
+            <div class="metric-header"><span class="metric-label">Erasures</span></div>
+            <div class="metric-value" id="decErasures">0 / 32</div>
+            <div class="metric-sub">Bits below confidence threshold</div>
+          </div>
+          <div class="metric-tile">
+            <div class="metric-header"><span class="metric-label">Verify BER (if ref given)</span></div>
+            <div class="metric-value" id="decBer">N/A</div>
+            <div class="metric-sub">Blank = pure blind extraction</div>
+          </div>
+          <div class="metric-tile">
+            <div class="metric-header"><span class="metric-label">Verify NC (if ref given)</span></div>
+            <div class="metric-value" id="decNc">N/A</div>
+            <div class="metric-sub">+1.0 = exact payload match</div>
+          </div>
+        </div>
+
+        <div class="register-grid" id="decRegisterGrid"></div>
+      </section>
+
+      <!-- Blind DCT Inspector for Received Audio -->
+      <div class="workbench-grid" id="decoderInspectorGrid" style="display: none;">
+        <section class="card" style="margin-bottom: 0;">
+          <div class="card-title-bar">
+            <div>
+              <h3 class="card-title">Received Audio DCT-II Spectrum (Blind)</h3>
+              <p class="card-subtitle" id="decDctSubtitle">Frame 1 &middot; No original audio available</p>
+            </div>
+          </div>
+          <div class="chart-wrapper">
+            <canvas id="decDctChart"></canvas>
+          </div>
+        </section>
+
+        <section class="card" style="margin-bottom: 0;">
+          <div class="card-title-bar">
+            <div>
+              <h3 class="card-title">Blind Pair Comparison</h3>
+              <p class="card-subtitle" id="decPairSubtitle">Frame 1 &middot; Key-derived pair (i, j)</p>
+            </div>
+          </div>
+
+          <div class="pair-hero">
+            <div class="pair-coeff-box">
+              <span class="coeff-badge" id="decBoxCiIndex">Coeff C[i]</span>
+              <div class="coeff-freq" id="decBoxCiFreq">Freq: -- Hz</div>
+              <div class="coeff-values">
+                <div class="val-row"><span class="val-label">Received |C'|:</span><span class="val-num" id="decBoxCiMod" style="color: var(--accent);">--</span></div>
+              </div>
+            </div>
+
+            <div class="pair-coeff-box">
+              <span class="coeff-badge" id="decBoxCjIndex">Coeff C[j]</span>
+              <div class="coeff-freq" id="decBoxCjFreq">Freq: -- Hz</div>
+              <div class="coeff-values">
+                <div class="val-row"><span class="val-label">Received |C'|:</span><span class="val-num" id="decBoxCjMod" style="color: var(--accent);">--</span></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="math-explanation" id="decMathExplanation">
+            Waiting for decoded frame...
+          </div>
+        </section>
+      </div>
+
+    </div>
+
+    <!-- TAB 3: PC MICROPHONE CAPTURE & PROBE -->
+    <div id="viewMic" style="display: none;">
+      <section class="card mic-section">
+        <h2 style="font-size: 18px; font-weight: 700; color: var(--text-main);">PC Microphone Capture &amp; Real-Time DCT Probe</h2>
+        <p style="font-size: 13px; color: var(--text-muted); margin-top: 4px;">
+          Record a real audio clip from your PC microphone (auto-trims leading silence and loads straight into PC #1's Encoder), or inspect live DCT coefficients.
+        </p>
+
+        <div class="mic-actions-row">
+          <button class="btn-primary" id="btnMicRecord" onclick="toggleMicRecording()">
+            Record Mic Clip (for Watermarking)
+          </button>
+          <button class="btn-secondary" id="btnMicToggle" onclick="toggleMicrophone()">
+            Start Live DCT Probe Only
+          </button>
+        </div>
+        <p id="micRecordStatus" style="font-size: 12px; color: var(--text-muted); margin-top: 10px;"></p>
+
         <canvas class="mic-scope" id="micScopeCanvas" width="800" height="140"></canvas>
 
-        <!-- Live Probe Diagnostics -->
         <div class="live-probe-card">
           <div style="display: flex; justify-content: space-between; margin-bottom: 8px;">
-            <span style="font-size: 12px; font-weight: 700; text-transform: uppercase; color: var(--text-muted);">Frame Probe Status</span>
+            <span style="font-size: 12px; font-weight: 700; text-transform: uppercase; color: var(--text-muted);">Live Frame Probe (Bit 0)</span>
             <span class="badge" id="micRmsBadge">RMS: 0.000000</span>
           </div>
 
@@ -322,7 +521,6 @@
             <span style="font-family: var(--font-mono); font-weight: 700; font-size: 16px; color: var(--accent);" id="micBit">--</span>
           </div>
         </div>
-
       </section>
     </div>
 
