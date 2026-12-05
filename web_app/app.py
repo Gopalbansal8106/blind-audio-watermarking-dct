@@ -51,7 +51,7 @@ app = Flask(
 app.config["SECRET_KEY"] = os.environ.get(
     "FLASK_SECRET_KEY", "audio-watermark-dashboard-local-session"
 )
-socketio = SocketIO(app, cors_allowed_origins="*")
+socketio = SocketIO(app, cors_allowed_origins="*", async_mode="threading")
 
 INPUT_DIR = os.path.join(ROOT_DIR, "data", "input")
 OUTPUT_DIR = os.path.join(ROOT_DIR, "data", "output")
@@ -1012,4 +1012,10 @@ if __name__ == "__main__":
     if cli_args.host == "0.0.0.0":
         print(f"  Wi-Fi Receiver URL (paste into PC #1):       http://{lan_ip}:{cli_args.port}")
     print("=" * 64 + "\n")
-    socketio.run(app, host=cli_args.host, port=cli_args.port, debug=False)
+    socketio.run(
+        app,
+        host=cli_args.host,
+        port=cli_args.port,
+        debug=False,
+        allow_unsafe_werkzeug=True,
+    )
