@@ -113,8 +113,9 @@
             <div class="form-group">
               <label for="selectBandHigh">Frequency Band</label>
               <select id="selectBandHigh" class="form-control">
-                <option value="256" selected>Speech / Voice [8..256]</option>
+                <option value="auto" selected>Auto (Best Fit)</option>
                 <option value="512">Wide / Music [8..512]</option>
+                <option value="256">Speech / Voice [8..256]</option>
                 <option value="128">Low-Mid Only [8..128]</option>
               </select>
             </div>
@@ -123,8 +124,9 @@
             <div class="form-group">
               <label for="selectRepetitions">Error Resilience</label>
               <select id="selectRepetitions" class="form-control">
+                <option value="auto" selected>Auto (1x or 3x Vote)</option>
                 <option value="1">1x Single Pass (&ge;1.5s)</option>
-                <option value="3" selected>3x Majority Vote (&ge;4.5s)</option>
+                <option value="3">3x Majority Vote (&ge;4.5s)</option>
               </select>
             </div>
 

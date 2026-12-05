@@ -266,3 +266,38 @@ def test_process_with_3x_repetition_and_short_clip_guard(isolated_client):
     assert data["extracted_payload"] == payload
 
 
+def test_auto_band_selects_low_mid_on_bandlimited_speech(isolated_client):
+    """When upper frequencies [128..512) lack energy, Auto must pick band [8..128) and get BER=0."""
+    from audio_watermarking.transforms import idct2
+
+    client, in_dir, _ = isolated_client
+    rng = np.random.default_rng(404)
+    n_frames = 80
+    frames = []
+    for _ in range(n_frames):
+        c = np.zeros(2048, dtype=np.float64)
+        # Put energy strictly in [8, 128) so higher bands fail/skip
+        c[8:128] = rng.standard_normal(120) * 0.4
+        frames.append(idct2(c))
+    sig = np.concatenate(frames)
+    sig = sig / (np.max(np.abs(sig)) + 1e-9) * 0.6
+    save_wav(str(in_dir / "lowband_voice.wav"), sig, 44100)
+
+    payload = "10110010011010011100101000110101"
+    res = client.post("/api/process", json={
+        "filename": "lowband_voice.wav",
+        "payload": payload,
+        "key": "auto-band-test-key",
+        "delta": 0.1,
+        "band_high": "auto",
+        "repetitions": "auto",
+    })
+    assert res.status_code == 200
+    data = res.get_json()
+    assert data["band_high"] == 128
+    assert data["auto_band"] is True
+    assert data["ber"] == 0.0
+    assert data["extracted_payload"] == payload
+
+
+

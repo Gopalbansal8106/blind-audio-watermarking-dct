@@ -300,13 +300,15 @@ async function runPipeline() {
   btn.disabled = true;
   btn.innerText = "Processing...";
 
+  const bandRaw = document.getElementById("selectBandHigh").value;
+  const repsRaw = document.getElementById("selectRepetitions").value;
   const payload = {
     filename: document.getElementById("selectAudio").value,
     payload: document.getElementById("inputPayload").value,
     key: document.getElementById("inputKey").value,
     delta: parseFloat(document.getElementById("sliderDelta").value),
-    band_high: parseInt(document.getElementById("selectBandHigh").value, 10),
-    repetitions: parseInt(document.getElementById("selectRepetitions").value, 10),
+    band_high: bandRaw === "auto" ? "auto" : parseInt(bandRaw, 10),
+    repetitions: repsRaw === "auto" ? "auto" : parseInt(repsRaw, 10),
     distortion_limit: 100.0,
     frame_size: 2048,
   };
@@ -355,7 +357,8 @@ async function runPipeline() {
     document.getElementById("valSnr").innerText = data.snr_db > 100 ? "> 99 dB" : `${data.snr_db.toFixed(2)} dB`;
     const totalEmbed = data.total_embed_bits || data.n_bits;
     document.getElementById("valCapacity").innerText = `${data.embedded_count} / ${totalEmbed}`;
-    document.getElementById("subCapacity").innerText = `${data.skipped_count} frames skipped (${data.repetitions || 1}x coding, band [8..${data.band_high || 256}])`;
+    const autoPrefix = (data.auto_band || data.auto_reps) ? "Auto chose " : "";
+    document.getElementById("subCapacity").innerText = `${autoPrefix}[8..${data.band_high || 256}], ${data.repetitions || 1}x · ${data.skipped_count} skipped`;
 
     const pOrig = document.getElementById("playerOriginal");
     const pWm = document.getElementById("playerWatermarked");

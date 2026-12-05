@@ -236,6 +236,73 @@ def get_presets():
     return jsonify({"presets": sorted(presets)})
 
 
+def _select_optimal_params(
+    samples: np.ndarray,
+    frames: List[np.ndarray],
+    orig_len: int,
+    payload_bits: List[int],
+    key: str,
+    frame_size: int,
+    band_low: int,
+    raw_band_high: Any,
+    raw_repetitions: Any,
+    delta: float,
+    distortion_limit: float,
+) -> Tuple[int, int]:
+    """
+    Pick the widest/highest-SNR (band_high, repetitions) combination that yields
+    BER == 0.0 and 0 skipped frames after 16-bit PCM quantisation.
+    """
+    n_bits = len(payload_bits)
+    auto_band = str(raw_band_high).lower() == "auto"
+    auto_reps = str(raw_repetitions).lower() == "auto"
+
+    band_candidates = [512, 256, 128] if auto_band else [int(raw_band_high)]
+    if auto_reps:
+        rep_candidates = [1, 3] if len(frames) >= 3 * n_bits else [1]
+    else:
+        rep_candidates = [int(raw_repetitions)]
+
+    best_score = None
+    best_choice = (band_candidates[0], rep_candidates[0])
+
+    for reps in rep_candidates:
+        encoded_bits = repeat_payload(payload_bits, reps)
+        total_embed = len(encoded_bits)
+        if len(frames) < total_embed:
+            continue
+
+        for bh in band_candidates:
+            try:
+                pairs = generate_pairs(key, total_embed, frame_size, band_low, bh)
+            except KeySequenceError:
+                continue
+
+            wm_frames, embed_rep = embed_payload(
+                frames, pairs, encoded_bits, delta=delta, max_distortion_limit=distortion_limit
+            )
+            wm_s = reconstruct(wm_frames, orig_len)
+            # Simulate exact 16-bit PCM WAV quantisation in memory
+            pcm16_s = np.clip(np.round(wm_s * 32767.0), -32768.0, 32767.0) / 32767.0
+            rel_frames, _ = split_frames(pcm16_s, frame_size)
+
+            raw_ext = extract_payload(rel_frames, pairs, total_embed, confidence_threshold=0.0)
+            ext_rep = decode_repeated_report(raw_ext, n_bits, reps)
+            cur_ber = ber(payload_bits, ext_rep.payload)
+            cur_snr = snr_db(samples, pcm16_s)
+
+            if cur_ber == 0.0 and embed_rep.n_skipped == 0:
+                return bh, reps
+
+            # Lower BER, fewer skips, higher SNR wins as fallback
+            score = (cur_ber, embed_rep.n_skipped, -float(cur_snr if not np.isnan(cur_snr) else -999.0))
+            if best_score is None or score < best_score:
+                best_score = score
+                best_choice = (bh, reps)
+
+    return best_choice
+
+
 @app.route("/api/process", methods=["POST"])
 def process_audio():
     """Run full watermarking pipeline (framing, DCT, embed, 16-bit WAV reload, blind extract)."""
@@ -247,11 +314,16 @@ def process_audio():
     distortion_limit = float(data.get("distortion_limit", 100.0))
     frame_size = int(data.get("frame_size", 2048))
     band_low = int(data.get("band_low", 8))
-    band_high = int(data.get("band_high", 256))
-    repetitions = int(data.get("repetitions", 1))
+    raw_band_high = data.get("band_high", "auto")
+    raw_repetitions = data.get("repetitions", "auto")
 
-    if repetitions < 1 or repetitions > 7:
-        return jsonify({"error": "Repetitions must be between 1 and 7."}), 400
+    auto_band = str(raw_band_high).lower() == "auto"
+    auto_reps = str(raw_repetitions).lower() == "auto"
+
+    if not auto_reps:
+        rep_val = int(raw_repetitions)
+        if rep_val < 1 or rep_val > 7:
+            return jsonify({"error": "Repetitions must be between 1 and 7."}), 400
 
     if not key:
         return jsonify({"error": "PRNG Shared Key cannot be empty."}), 400
@@ -261,8 +333,6 @@ def process_audio():
         return jsonify({"error": err}), 400
     assert payload_bits is not None
     n_bits = len(payload_bits)
-    encoded_bits = repeat_payload(payload_bits, repetitions)
-    total_embed_bits = len(encoded_bits)
 
     filepath = os.path.join(INPUT_DIR, os.path.basename(filename))
     if not os.path.exists(filepath):
@@ -280,15 +350,34 @@ def process_audio():
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
 
-    if len(frames) < total_embed_bits:
-        min_sec = total_embed_bits * frame_size / 44100.0
+    min_req = n_bits if auto_reps else n_bits * int(raw_repetitions)
+    if len(frames) < min_req:
+        min_sec = min_req * frame_size / 44100.0
+        reps_label = 1 if auto_reps else int(raw_repetitions)
         return jsonify({
             "error": (
-                f"{repetitions}x repetition for {n_bits} bits needs {total_embed_bits} frames "
+                f"{reps_label}x repetition for {n_bits} bits needs {min_req} frames "
                 f"(~{min_sec:.2f}s), but audio only has {len(frames)} frames ({len(samples)/44100:.2f}s). "
                 f"Switch to 1x Single Pass or use a longer clip."
             )
         }), 400
+
+    band_high, repetitions = _select_optimal_params(
+        samples=samples,
+        frames=frames,
+        orig_len=orig_len,
+        payload_bits=payload_bits,
+        key=key,
+        frame_size=frame_size,
+        band_low=band_low,
+        raw_band_high=raw_band_high,
+        raw_repetitions=raw_repetitions,
+        delta=delta,
+        distortion_limit=distortion_limit,
+    )
+
+    encoded_bits = repeat_payload(payload_bits, repetitions)
+    total_embed_bits = len(encoded_bits)
 
     try:
         pairs = generate_pairs(key, total_embed_bits, frame_size, band_low, band_high)
@@ -366,6 +455,8 @@ def process_audio():
         "total_embed_bits": total_embed_bits,
         "band_low": band_low,
         "band_high": band_high,
+        "auto_band": auto_band,
+        "auto_reps": auto_reps,
         "embedded_count": embed_rep.n_embedded,
         "skipped_count": embed_rep.n_skipped,
         "clip_count": clip_count,
