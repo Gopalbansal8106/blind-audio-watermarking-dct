@@ -312,12 +312,23 @@ async function runPipeline() {
   };
 
   try {
-    const res = await fetch("/api/process", {
+    let res = await fetch("/api/process", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    const data = await res.json();
+    let data = await res.json();
+
+    if (res.status === 400 && payload.repetitions > 1 && data.error && data.error.includes("Switch to 1x")) {
+      document.getElementById("selectRepetitions").value = "1";
+      payload.repetitions = 1;
+      res = await fetch("/api/process", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      data = await res.json();
+    }
 
     if (data.error) {
       alert("Error: " + data.error);
