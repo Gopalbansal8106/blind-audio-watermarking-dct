@@ -20,6 +20,8 @@ import io
 import os
 import socket
 import sys
+import threading
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -37,7 +39,12 @@ if SRC_DIR not in sys.path:
 from audio_watermarking.audio_io import AudioFormatError, generate_test_tone, load_wav, save_wav
 from audio_watermarking.attacks import awgn, gain_change, resample_roundtrip
 from audio_watermarking.embedder import embed_payload, repeat_payload
-from audio_watermarking.esp32_bridge import ESP32ProtocolError, ESP32Watermarker, list_serial_ports
+from audio_watermarking.esp32_bridge import (
+    ESP32ProtocolError,
+    ESP32Watermarker,
+    list_serial_ports,
+    parse_mac_address,
+)
 from audio_watermarking.extractor import (
     decode_repeated_report,
     extract_bit_from_frame,
@@ -58,6 +65,160 @@ def _resolve_esp32_port(requested_port: str) -> str:
     if not ports:
         raise ValueError("No ESP32 USB serial port detected. Connect the ESP32 and click Refresh.")
     return str(ports[0]["device"])
+
+
+# Thread-safe ESP32 port coordinator & background ESP-NOW RX listener state
+_esp32_lock = threading.Lock()
+_esp32_rx: Dict[str, Any] = {
+    "running": False,
+    "port": None,
+    "esp": None,
+    "thread": None,
+    "mac": "",
+    "stop_event": None,
+    "frames_rx": 0,
+    "total_frames": 0,
+    "last_rssi": None,
+    "last_session_id": None,
+    "last_error": None,
+}
+
+
+def _with_esp32_port(port: str, fn):
+    """Run fn(esp) on port, reusing the open RX listener handle if already active on port."""
+    with _esp32_lock:
+        if _esp32_rx["running"] and _esp32_rx["port"] == port and _esp32_rx["esp"] is not None:
+            return fn(_esp32_rx["esp"])
+    with ESP32Watermarker(port) as esp:
+        return fn(esp)
+
+
+def _stop_esp32_rx_listener() -> None:
+    """Stop any running background ESP-NOW listener and cleanly release its COM port."""
+    stop_ev = _esp32_rx.get("stop_event")
+    thr = _esp32_rx.get("thread")
+    if stop_ev is not None:
+        stop_ev.set()
+    if thr is not None and thr.is_alive():
+        thr.join(timeout=1.5)
+    with _esp32_lock:
+        esp = _esp32_rx.get("esp")
+        if esp is not None:
+            try:
+                esp.set_rx_mode(False)
+            except Exception:
+                pass
+            try:
+                esp.close()
+            except Exception:
+                pass
+        _esp32_rx.update({
+            "running": False,
+            "port": None,
+            "esp": None,
+            "thread": None,
+            "stop_event": None,
+        })
+
+
+def _esp32_rx_poll_loop(port: str, stop_ev: threading.Event) -> None:
+    """Poll connected Receiver ESP32 over USB for completed ESP-NOW audio frames."""
+    sessions: Dict[int, Dict[str, Any]] = {}
+    while not stop_ev.is_set():
+        pkt = None
+        try:
+            with _esp32_lock:
+                esp = _esp32_rx.get("esp")
+                if not _esp32_rx["running"] or esp is None:
+                    break
+                pkt = esp.fetch_rx_frame()
+        except (ESP32ProtocolError, OSError, ValueError) as exc:
+            with _esp32_lock:
+                _esp32_rx["last_error"] = str(exc)
+                _esp32_rx["running"] = False
+            break
+
+        if pkt is None:
+            stop_ev.wait(0.012)
+            continue
+
+        sid = int(pkt["session_id"])
+        fidx = int(pkt["frame_idx"])
+        tot = int(pkt["total_frames"])
+        rssi = int(pkt["rssi"])
+        n_samp = int(pkt["n_samples"])
+
+        sess = sessions.get(sid)
+        if sess is None or sess["total_frames"] != tot:
+            sess = {
+                "frames": {},
+                "total_frames": tot,
+                "n_samples": n_samp,
+                "rssi_sum": 0,
+                "count": 0,
+                "t0": time.monotonic(),
+            }
+            sessions[sid] = sess
+
+        if fidx not in sess["frames"]:
+            sess["frames"][fidx] = pkt["frame"]
+            sess["rssi_sum"] += rssi
+            sess["count"] += 1
+
+        with _esp32_lock:
+            _esp32_rx["frames_rx"] = len(sess["frames"])
+            _esp32_rx["total_frames"] = tot
+            _esp32_rx["last_rssi"] = rssi
+            _esp32_rx["last_session_id"] = sid
+            _esp32_rx["last_error"] = None
+
+        if len(sess["frames"]) >= tot and tot > 0:
+            ordered = [sess["frames"][i] for i in range(tot)]
+            samples = reconstruct(ordered, tot * n_samp)
+            recv_path = os.path.join(OUTPUT_DIR, "received_watermarked.wav")
+            save_wav(recv_path, samples, 44100)
+            reloaded, _, meta = load_wav(recv_path, expected_sr=44100, expected_channels=1)
+            frames_split, _ = split_frames(reloaded, n_samp)
+
+            avg_rssi = round(sess["rssi_sum"] / max(1, sess["count"]), 1)
+            transfer_ms = round((time.monotonic() - sess["t0"]) * 1000.0, 1)
+            received_at = datetime.now().strftime("%H:%M:%S")
+            fname = f"espnow_session_{sid}.wav"
+            sender_label = f"ESP32 ESP-NOW ({port}, avg {avg_rssi} dBm)"
+
+            received_session.update({
+                "has_file": True,
+                "wav_path": recv_path,
+                "filename": fname,
+                "sender_name": sender_label,
+                "received_at": received_at,
+                "duration_s": round(meta.duration_s, 2),
+                "frame_size": n_samp,
+                "frames": frames_split,
+                "pairs": [],
+                "extract_report": None,
+                "event_counter": received_session["event_counter"] + 1,
+            })
+
+            event_payload = {
+                "has_file": True,
+                "filename": fname,
+                "sender_name": sender_label,
+                "received_at": received_at,
+                "duration_s": received_session["duration_s"],
+                "frame_size": n_samp,
+                "band_low": received_session["band_low"],
+                "band_high": received_session["band_high"],
+                "n_bits": received_session["n_bits"],
+                "repetitions": received_session.get("repetitions", 1),
+                "bytes_received": os.path.getsize(recv_path),
+                "avg_rssi": avg_rssi,
+                "transfer_ms": transfer_ms,
+                "transport": "espnow",
+                "event_counter": received_session["event_counter"],
+            }
+            socketio.emit("watermarked_received", event_payload)
+            sessions.pop(sid, None)
 
 app = Flask(
     __name__,
@@ -330,8 +491,9 @@ def process_audio():
     raw_repetitions = data.get("repetitions", "auto")
     compute_engine = str(data.get("compute_engine", "python")).strip().lower()
     esp32_port = str(data.get("esp32_port", "")).strip()
+    peer_mac = str(data.get("peer_mac", "")).strip()
 
-    if compute_engine not in ("python", "esp32"):
+    if compute_engine not in ("python", "esp32", "esp32_espnow"):
         return jsonify({"error": f"Unsupported compute_engine: {compute_engine}"}), 400
 
     auto_band = str(raw_band_high).lower() == "auto"
@@ -412,30 +574,33 @@ def process_audio():
             return jsonify({"error": str(exc)}), 400
 
         try:
-            with ESP32Watermarker(port) as esp:
-                wm_frames, embed_rep, embed_hw = esp.embed_payload(
+            def _do_esp32_local(esp):
+                wm_f, emb_r, emb_h = esp.embed_payload(
                     frames,
                     pairs,
                     encoded_bits,
                     delta=delta,
                     max_distortion_limit=distortion_limit,
                 )
-                wm_samples = reconstruct(wm_frames, orig_len)
-                clip_count = save_wav(wm_path, wm_samples, 44100)
+                wm_s = reconstruct(wm_f, orig_len)
+                c_count = save_wav(wm_path, wm_s, 44100)
                 save_wav(orig_path, samples, 44100)
-
-                # Reload from actual 16-bit PCM WAV so extraction reflects real WAV quantisation
-                reloaded_wm, _, _ = load_wav(wm_path, expected_sr=44100)
-                reloaded_frames, _ = split_frames(reloaded_wm, frame_size)
-
-                raw_extract_rep, extract_hw = esp.extract_payload(
-                    reloaded_frames, pairs, total_embed_bits, confidence_threshold=0.0
+                rel_wm, _, _ = load_wav(wm_path, expected_sr=44100)
+                rel_f, _ = split_frames(rel_wm, frame_size)
+                raw_ext, ext_h = esp.extract_payload(
+                    rel_f, pairs, total_embed_bits, confidence_threshold=0.0
                 )
+                return wm_f, emb_r, emb_h, c_count, rel_wm, rel_f, raw_ext, ext_h
+
+            wm_frames, embed_rep, embed_hw, clip_count, reloaded_wm, reloaded_frames, raw_extract_rep, extract_hw = _with_esp32_port(
+                port, _do_esp32_local
+            )
         except (ESP32ProtocolError, OSError, ValueError) as exc:
             return jsonify({"error": f"ESP32 hardware error ({port}): {exc}"}), 502
 
         hw_stats = {
             "engine": "esp32",
+            "transport": "usb",
             "port": embed_hw["port"],
             "cpu_mhz": embed_hw["cpu_mhz"],
             "mac": embed_hw["mac"],
@@ -445,6 +610,56 @@ def process_audio():
             "total_proc_ms": round(
                 float(embed_hw["total_proc_ms"]) + float(extract_hw["total_proc_ms"]), 2
             ),
+        }
+    elif compute_engine == "esp32_espnow":
+        try:
+            port = _resolve_esp32_port(esp32_port)
+            if not peer_mac:
+                raise ValueError("Receiver ESP32 Peer MAC address is required for ESP-NOW transfer.")
+            parse_mac_address(peer_mac)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+
+        try:
+            def _do_espnow_tx(esp):
+                return esp.wireless_embed_and_send_payload(
+                    peer_mac=peer_mac,
+                    frames=frames,
+                    pairs=pairs,
+                    payload_bits=encoded_bits,
+                    delta=delta,
+                    max_distortion_limit=distortion_limit,
+                )
+
+            wm_frames, embed_rep, tx_hw = _with_esp32_port(port, _do_espnow_tx)
+        except (ESP32ProtocolError, OSError, ValueError) as exc:
+            return jsonify({"error": f"ESP32 ESP-NOW error ({port}): {exc}"}), 502
+
+        wm_samples = reconstruct(wm_frames, orig_len)
+        clip_count = save_wav(wm_path, wm_samples, 44100)
+        save_wav(orig_path, samples, 44100)
+
+        reloaded_wm, _, _ = load_wav(wm_path, expected_sr=44100)
+        reloaded_frames, _ = split_frames(reloaded_wm, frame_size)
+        raw_extract_rep = extract_payload(
+            reloaded_frames, pairs, total_embed_bits, confidence_threshold=0.0
+        )
+
+        hw_stats = {
+            "engine": "esp32_espnow",
+            "transport": "espnow",
+            "port": tx_hw["port"],
+            "cpu_mhz": tx_hw["cpu_mhz"],
+            "mac": tx_hw["mac"],
+            "peer_mac": tx_hw["peer_mac"],
+            "session_id": tx_hw["session_id"],
+            "frames_sent": tx_hw["frames_sent"],
+            "packets_sent": tx_hw["packets_sent"],
+            "retries": tx_hw["retries"],
+            "embed_ms_per_frame": tx_hw["mean_proc_ms"],
+            "rf_ms_per_frame": tx_hw["rf_ms_per_frame"],
+            "rf_total_ms": tx_hw["rf_total_ms"],
+            "total_proc_ms": round(float(tx_hw["total_proc_ms"]) + float(tx_hw["rf_total_ms"]), 2),
         }
     else:
         wm_frames, embed_rep = embed_payload(
@@ -1080,10 +1295,12 @@ def blind_decode():
             return jsonify({"error": str(exc)}), 400
 
         try:
-            with ESP32Watermarker(port) as esp:
-                raw_extract_rep, extract_hw = esp.extract_payload(
+            raw_extract_rep, extract_hw = _with_esp32_port(
+                port,
+                lambda esp: esp.extract_payload(
                     frames, pairs, total_extract_bits, confidence_threshold=conf_thresh
-                )
+                ),
+            )
         except (ESP32ProtocolError, OSError, ValueError) as exc:
             return jsonify({"error": f"ESP32 hardware error ({port}): {exc}"}), 502
 
@@ -1249,11 +1466,178 @@ def ping_esp32():
         return jsonify({"error": str(exc)}), 400
 
     try:
-        with ESP32Watermarker(port) as esp:
-            info = esp.ping()
+        info = _with_esp32_port(port, lambda esp: esp.ping())
         return jsonify(info)
     except (ESP32ProtocolError, OSError, ValueError) as exc:
         return jsonify({"error": f"Failed to reach ESP32 on {port}: {exc}"}), 502
+
+
+@app.route("/api/esp32/discover", methods=["POST"])
+def discover_esp32_peers():
+    """Broadcast ESP-NOW scan request from local ESP32 to find listening receiver peers."""
+    data = request.json or {}
+    requested_port = str(data.get("port", "")).strip()
+    scan_ms = int(data.get("scan_ms", 400))
+    try:
+        port = _resolve_esp32_port(requested_port)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    try:
+        peers = _with_esp32_port(port, lambda esp: esp.discover_peers(scan_ms=scan_ms))
+        return jsonify({"port": port, "peers": peers})
+    except (ESP32ProtocolError, OSError, ValueError) as exc:
+        return jsonify({"error": f"ESP32 peer scan failed on {port}: {exc}"}), 502
+
+
+@app.route("/api/esp32/rx/start", methods=["POST"])
+def start_esp32_rx():
+    """Put Receiver ESP32 into continuous ESP-NOW wireless listening mode."""
+    data = request.json or {}
+    requested_port = str(data.get("port", "")).strip()
+    try:
+        port = _resolve_esp32_port(requested_port)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    _stop_esp32_rx_listener()
+    try:
+        esp = ESP32Watermarker(port)
+        rx_info = esp.set_rx_mode(True)
+    except (ESP32ProtocolError, OSError, ValueError) as exc:
+        return jsonify({"error": f"Failed to start ESP-NOW listener on {port}: {exc}"}), 502
+
+    stop_ev = threading.Event()
+    thr = threading.Thread(
+        target=_esp32_rx_poll_loop,
+        args=(port, stop_ev),
+        daemon=True,
+        name=f"esp32-rx-{port}",
+    )
+    with _esp32_lock:
+        _esp32_rx.update({
+            "running": True,
+            "port": port,
+            "esp": esp,
+            "thread": thr,
+            "mac": rx_info["mac"],
+            "stop_event": stop_ev,
+            "frames_rx": 0,
+            "total_frames": 0,
+            "last_rssi": None,
+            "last_session_id": None,
+            "last_error": None,
+        })
+    thr.start()
+
+    return jsonify({
+        "status": "listening",
+        "port": port,
+        "mac": rx_info["mac"],
+    })
+
+
+@app.route("/api/esp32/rx/stop", methods=["POST"])
+def stop_esp32_rx():
+    """Stop the active Receiver ESP32 wireless listener and release its COM port."""
+    _stop_esp32_rx_listener()
+    return jsonify({"status": "stopped"})
+
+
+@app.route("/api/esp32/rx/status", methods=["GET"])
+def get_esp32_rx_status():
+    """Return status and live frame progress of the Receiver ESP32 wireless listener."""
+    with _esp32_lock:
+        return jsonify({
+            "running": bool(_esp32_rx["running"]),
+            "port": _esp32_rx["port"],
+            "mac": _esp32_rx["mac"],
+            "frames_rx": int(_esp32_rx["frames_rx"]),
+            "total_frames": int(_esp32_rx["total_frames"]),
+            "last_rssi": _esp32_rx["last_rssi"],
+            "last_session_id": _esp32_rx["last_session_id"],
+            "last_error": _esp32_rx["last_error"],
+            "event_counter": int(received_session["event_counter"]),
+        })
+
+
+@app.route("/api/esp32/wireless-send", methods=["POST"])
+def wireless_send_existing():
+    """
+    Send the currently watermarked (or attacked) WAV from PC #1 -> ESP32 #1 -> ESP-NOW -> ESP32 #2.
+    """
+    data = request.json or {}
+    requested_port = str(data.get("port", data.get("esp32_port", ""))).strip()
+    peer_mac = str(data.get("peer_mac", "")).strip()
+    use_attacked = bool(data.get("use_attacked", False))
+
+    try:
+        port = _resolve_esp32_port(requested_port)
+        if not peer_mac:
+            raise ValueError("Receiver ESP32 Peer MAC address is required.")
+        parse_mac_address(peer_mac)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    wav_path = os.path.join(
+        OUTPUT_DIR,
+        "dashboard_attacked.wav" if use_attacked else "dashboard_watermarked.wav",
+    )
+    if not os.path.exists(wav_path):
+        return jsonify({"error": "No watermarked audio ready. Run 'Embed & Extract' first."}), 400
+
+    try:
+        samples, _, _ = load_wav(wav_path, expected_sr=44100, expected_channels=1)
+        frame_size = int(data.get("frame_size", active_session.get("frame_size", 2048)))
+        frames, _ = split_frames(samples, frame_size)
+    except (AudioFormatError, ValueError) as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    sid = (int(time.time() * 100) % 65000) + 1
+    total_frames = len(frames)
+
+    def _tx_all(esp):
+        ping_info = esp.ping()
+        t_rf_us = 0
+        t_retries = 0
+        t_pkts = 0
+        for idx, frame in enumerate(frames):
+            _, _, st = esp.wireless_send_frame(
+                peer_mac=peer_mac,
+                session_id=sid,
+                frame_idx=idx,
+                total_frames=total_frames,
+                frame=frame,
+                embed=False,
+                echo_pcm=False,
+            )
+            t_rf_us += st["rf_us"]
+            t_retries += st["retries"]
+            t_pkts += st["packets_sent"]
+        return ping_info, t_rf_us, t_retries, t_pkts
+
+    try:
+        ping_info, rf_us, retries, pkts = _with_esp32_port(port, _tx_all)
+    except (ESP32ProtocolError, OSError, ValueError) as exc:
+        return jsonify({"error": f"ESP-NOW wireless send failed ({port}): {exc}"}), 502
+
+    return jsonify({
+        "status": "sent",
+        "transport": "espnow",
+        "port": port,
+        "src_mac": ping_info["mac"],
+        "peer_mac": peer_mac.lower(),
+        "session_id": sid,
+        "frames_sent": total_frames,
+        "packets_sent": pkts,
+        "retries": retries,
+        "rf_total_ms": round(rf_us / 1000.0, 2),
+        "rf_ms_per_frame": round((rf_us / max(1, total_frames)) / 1000.0, 2),
+        "band_low": active_session.get("band_low", 8),
+        "band_high": active_session.get("band_high", 256),
+        "repetitions": active_session.get("repetitions", 1),
+        "n_bits": len(active_session.get("payload_str", "")) or 32,
+    })
 
 
 if __name__ == "__main__":

@@ -155,6 +155,7 @@
               <select id="selectEngine" class="form-control dsp-engine-select" onchange="onEngineChange('enc')">
                 <option value="python" selected>Python CPU (NumPy/SciPy)</option>
                 <option value="esp32">ESP32 Hardware (USB Serial)</option>
+                <option value="esp32_espnow">ESP32 + ESP-NOW Wireless (ESP &rarr; ESP)</option>
               </select>
               <div class="dsp-esp-controls" id="encEspPortWrap" style="display: none;">
                 <select id="selectEspPortEnc" class="form-control dsp-port-select" onchange="syncEspPort('enc')">
@@ -171,17 +172,21 @@
         </div>
       </section>
 
-      <!-- 2-PC Wi-Fi Transfer Bar -->
+      <!-- 2-PC / ESP-NOW Transfer Bar -->
       <section class="card wifi-transfer-card">
         <div class="wifi-bar">
           <div class="wifi-info">
             <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
-              <span class="wifi-title">2-PC Wi-Fi Connection (PC #1 &rarr; PC #2)</span>
+              <span class="wifi-title" id="transferBarTitle">Transfer Link (PC #1 &rarr; PC #2)</span>
+              <div class="role-segmented" style="padding: 2px;">
+                <button type="button" class="role-btn active" id="txModeWifiBtn" onclick="setTransferMode('wifi')" style="padding: 4px 10px;">Wi-Fi HTTP</button>
+                <button type="button" class="role-btn" id="txModeEspNowBtn" onclick="setTransferMode('espnow')" style="padding: 4px 10px;">ESP32 ESP-NOW (RF)</button>
+              </div>
               <span class="badge" id="senderConnBadge">Not Paired</span>
             </div>
-            <span class="wifi-sub">Connect to the Receiver PC first, then send <strong>only</strong> the watermarked WAV + framing size. Original audio, key, and payload stay private here.</span>
+            <span class="wifi-sub" id="transferBarSub">Connect to the Receiver PC first, then send <strong>only</strong> the watermarked WAV + framing size. Original audio, key, and payload stay private here.</span>
           </div>
-          <div class="wifi-controls">
+          <div class="wifi-controls" id="wifiTransferControls">
             <input type="text" id="inputPeerUrl" class="form-control" placeholder="http://192.168.x.x:5000" style="min-width: 210px;">
             <button class="btn-secondary" id="btnUseLoopback" onclick="fillLoopbackUrl()" title="Fill this PC's loopback URL for local testing">
               Use Localhost
@@ -195,6 +200,19 @@
             </label>
             <button class="btn-accent" id="btnSendPeer" onclick="sendToPeer()" style="white-space: nowrap;">
               Send to Receiver PC
+            </button>
+          </div>
+          <div class="wifi-controls" id="espNowTransferControls" style="display: none;">
+            <input type="text" id="inputEspPeerMac" class="form-control" placeholder="Receiver ESP32 MAC (e.g. b0:cb:d8:09:b2:d0)" style="min-width: 245px;">
+            <button type="button" class="btn-secondary" id="btnScanEspPeers" onclick="discoverEsp32Peers()">
+              Scan Peers
+            </button>
+            <label class="checkbox-label" title="Transmit attacked WAV instead of clean watermarked WAV over ESP-NOW">
+              <input type="checkbox" id="chkSendAttackedEsp">
+              Send Attacked Copy
+            </label>
+            <button type="button" class="btn-accent" id="btnSendEspNow" onclick="sendViaEspNow()" style="white-space: nowrap;">
+              Send via ESP-NOW
             </button>
           </div>
         </div>
@@ -462,7 +480,9 @@
               </select>
               <button type="button" class="btn-secondary" onclick="refreshEsp32Ports()">Refresh</button>
               <button type="button" class="btn-secondary" id="btnPingEspDec" onclick="pingEsp32Node('dec')">Test ESP32</button>
+              <button type="button" class="btn-accent" id="btnToggleEspRx" onclick="toggleEspRxListener()">Listen ESP-NOW</button>
               <span class="badge" id="decEspStatus">Standby</span>
+              <span class="badge" id="decEspRxBadge" style="display: none;">RX Idle</span>
             </div>
           </div>
           <div class="hw-telemetry" id="decHwTelemetry" style="display: none;"></div>

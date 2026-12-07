@@ -113,6 +113,12 @@ You can offload per-frame orthonormal DCT-II / IDCT-II and pairwise bit embeddin
 2. In **Encoder Workbench** (`DSP Compute Engine`) or **PC #2 Blind Decoder** (`Decoder Compute Engine`), switch from **Python CPU (NumPy/SciPy)** to **ESP32 Hardware (USB Serial)**.
 3. Select the USB COM port (or leave auto-detected), click **Test ESP32** to verify chip MHz/heap/MAC telemetry, then run **Embed & Extract** or **Blindly Extract** — the dashboard displays live hardware per-frame compute timing (`ms/f`).
 
+### Direct ESP32 ↔ ESP32 Wireless Transfer (ESP-NOW RF)
+When both PC #1 and PC #2 (or two USB ports on a single test PC) have flashed ESP32 boards connected:
+1. On **PC #2 · Blind Decoder**, select the receiver COM port and click **Listen ESP-NOW**.
+2. On **PC #1 · Encoder Workbench**, set **DSP Compute Engine** to **ESP32 + ESP-NOW Wireless (ESP → ESP)** (or switch the Transfer Bar to **ESP32 ESP-NOW (RF)**), click **Scan Peers** to auto-detect the receiver's MAC, and run **Embed & Extract** (or **Send via ESP-NOW**).
+3. Frames embed on **ESP32 #1**, travel directly over 2.4 GHz **ESP-NOW** with 64-bit chunk bitmap ARQ & zero packet loss (no laptop-to-laptop Wi-Fi required), reconstruct on **ESP32 #2**, and blindly extract on **ESP32 #2**.
+
 ---
 
 ## Algorithm & Auto Band Selection

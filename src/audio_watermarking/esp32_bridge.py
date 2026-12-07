@@ -36,6 +36,26 @@ def crc16_ccitt(data: bytes, init: int = 0xFFFF) -> int:
     return crc
 
 
+def parse_mac_address(mac_str: str) -> bytes:
+    """Parse 'aa:bb:cc:dd:ee:ff' or 'aa-bb-cc-dd-ee-ff' into 6 raw bytes."""
+    cleaned = mac_str.strip().replace("-", ":").replace(" ", "")
+    parts = cleaned.split(":")
+    if len(parts) != 6:
+        raise ValueError(f"Invalid MAC address {mac_str!r}; expected aa:bb:cc:dd:ee:ff.")
+    try:
+        raw = bytes(int(p, 16) for p in parts)
+    except ValueError as exc:
+        raise ValueError(f"Invalid MAC address {mac_str!r}: {exc}") from exc
+    if any(b < 0 or b > 255 for b in raw):
+        raise ValueError(f"Invalid MAC byte in {mac_str!r}.")
+    return raw
+
+
+def format_mac_address(mac_bytes: bytes) -> str:
+    """Format 6 MAC bytes into lowercase colon-separated string."""
+    return ":".join(f"{b:02x}" for b in mac_bytes[:6])
+
+
 def list_serial_ports(include_bluetooth: bool = False) -> List[Dict[str, str]]:
     """List available serial ports, prioritizing USB-UART bridges (ESP32)."""
     ports = []
@@ -334,3 +354,227 @@ class ESP32Watermarker:
             "total_proc_ms": round(total_proc_us / 1000.0, 2),
         }
         return report, hw_stats
+
+    def discover_peers(self, scan_ms: int = 400) -> List[Dict[str, object]]:
+        """Actively scan for listening ESP32 ESP-NOW peers via RF broadcast."""
+        units = max(1, min(25, int(scan_ms // 100) or 1))
+        self._send_packet("D", bytes([units]))
+        pl = self._recv_packet("d")
+        if len(pl) < 1:
+            raise ESP32ProtocolError("Empty discover reply from ESP32.")
+        count = int(pl[0])
+        expected = 1 + count * 10
+        if len(pl) != expected:
+            raise ESP32ProtocolError(f"Unexpected discover reply length {len(pl)} != {expected}.")
+
+        peers: List[Dict[str, object]] = []
+        off = 1
+        for _ in range(count):
+            mac = format_mac_address(pl[off : off + 6])
+            rssi, rx_ready, age_ms = struct.unpack("<bBH", pl[off + 6 : off + 10])
+            peers.append({
+                "mac": mac,
+                "rssi": int(rssi),
+                "rx_ready": bool(rx_ready),
+                "age_ms": int(age_ms),
+            })
+            off += 10
+        peers.sort(key=lambda item: (not item["rx_ready"], -item["rssi"]))
+        return peers
+
+    def set_rx_mode(self, enable: bool = True) -> Dict[str, object]:
+        """Enable or disable ESP-NOW wireless frame reception on this ESP32."""
+        self._send_packet("R", b"\x01" if enable else b"\x00")
+        pl = self._recv_packet("r")
+        if len(pl) != 8:
+            raise ESP32ProtocolError(f"Unexpected rx_mode reply length {len(pl)}.")
+        rx_on = bool(pl[0])
+        mac = format_mac_address(pl[1:7])
+        queued = int(pl[7])
+        return {"rx_enabled": rx_on, "mac": mac, "queued_frames": queued}
+
+    def fetch_rx_frame(self) -> Optional[Dict[str, object]]:
+        """Pop the next completed wireless audio frame from ESP32 RX queue, if any."""
+        self._send_packet("F")
+        pl = self._recv_packet("f")
+        if len(pl) < 2:
+            raise ESP32ProtocolError(f"Unexpected fetch reply length {len(pl)}.")
+        has_frame = bool(pl[0])
+        if not has_frame:
+            return None
+        if len(pl) < 10:
+            raise ESP32ProtocolError("Truncated wireless frame header from ESP32.")
+        _, sid, fidx, tot_frames, rssi, n = struct.unpack("<BHHHbH", pl[:10])
+        pcm_bytes = pl[10:]
+        if len(pcm_bytes) != 2 * n:
+            raise ESP32ProtocolError(f"Wireless frame PCM length {len(pcm_bytes)} != {2 * n}.")
+        frame = np.frombuffer(pcm_bytes, dtype="<i2").astype(np.float64) / 32768.0
+        return {
+            "session_id": int(sid),
+            "frame_idx": int(fidx),
+            "total_frames": int(tot_frames),
+            "rssi": int(rssi),
+            "n_samples": int(n),
+            "frame": frame,
+        }
+
+    def wireless_send_frame(
+        self,
+        peer_mac: str,
+        session_id: int,
+        frame_idx: int,
+        total_frames: int,
+        frame: np.ndarray,
+        embed: bool = False,
+        echo_pcm: bool = False,
+        pair: Tuple[int, int] = (0, 0),
+        bit: int = 0,
+        delta: float = 0.1,
+        max_distortion_limit: float = 100.0,
+    ) -> Tuple[Optional[np.ndarray], Optional[EmbedResult], Dict[str, object]]:
+        """Optionally embed one frame on ESP32 and reliably transmit via ESP-NOW RF."""
+        mac_bytes = parse_mac_address(peer_mac)
+        n = len(frame)
+        pcm16 = np.clip(np.round(frame * 32767.0), -32768, 32767).astype("<i2")
+        flags = (0x01 if embed else 0) | (0x02 if echo_pcm else 0)
+        header = mac_bytes + struct.pack(
+            "<HHHBHHBffH",
+            int(session_id) & 0xFFFF,
+            int(frame_idx),
+            int(total_frames),
+            int(flags),
+            int(pair[0]),
+            int(pair[1]),
+            int(bit),
+            float(delta),
+            float(max_distortion_limit),
+            n,
+        )
+        self._send_packet("W", header + pcm16.tobytes())
+        pl = self._recv_packet("w")
+        if len(pl) < 19:
+            raise ESP32ProtocolError(f"Unexpected wireless_send reply length {len(pl)}.")
+
+        status, dsp_us, rf_us, retries, pkts_sent, distortion, clips, embedded_flag = struct.unpack(
+            "<BIIBHfHB", pl[:19]
+        )
+        if status == 2:
+            raise ESP32ProtocolError("ESP32 rejected wireless_send arguments.")
+        if status == 3:
+            raise ESP32ProtocolError(
+                f"ESP-NOW wireless ACK timed out on frame {frame_idx} -> {peer_mac}. "
+                "Verify Receiver ESP32 Wireless Listener is active."
+            )
+
+        out_pcm: Optional[np.ndarray] = None
+        if echo_pcm:
+            if len(pl) != 19 + 2 * n:
+                raise ESP32ProtocolError(
+                    f"Unexpected wireless_send PCM length {len(pl) - 19} != {2 * n}."
+                )
+            out_pcm = np.frombuffer(pl[19:], dtype="<i2").astype(np.float64) / 32768.0
+
+        emb_res: Optional[EmbedResult] = None
+        if embed:
+            emb_ok = embedded_flag == 1
+            emb_res = EmbedResult(
+                bit=bit,
+                embedded=emb_ok,
+                skip_reason=None if emb_ok else "Skipped by ESP32 (silence or distortion limit).",
+                distortion=float(distortion),
+            )
+
+        rf_stats = {
+            "dsp_us": int(dsp_us),
+            "rf_us": int(rf_us),
+            "retries": int(retries),
+            "packets_sent": int(pkts_sent),
+            "clip_count": int(clips),
+        }
+        return out_pcm, emb_res, rf_stats
+
+    def wireless_embed_and_send_payload(
+        self,
+        peer_mac: str,
+        frames: List[np.ndarray],
+        pairs: List[Tuple[int, int]],
+        payload_bits: List[int],
+        delta: float = 0.1,
+        max_distortion_limit: float = 100.0,
+        session_id: Optional[int] = None,
+    ) -> Tuple[List[np.ndarray], EmbedReport, Dict[str, object]]:
+        """Embed watermark on ESP32 #1 and stream all audio frames over ESP-NOW to ESP32 #2."""
+        n_bits = len(payload_bits)
+        total_frames = len(frames)
+        if len(pairs) != n_bits:
+            raise ValueError(f"len(pairs)={len(pairs)} != len(payload_bits)={n_bits}.")
+        if n_bits > total_frames:
+            raise ValueError(f"Payload requires {n_bits} frames, only {total_frames} available.")
+
+        ping_info = self.ping()
+        sid = session_id if session_id is not None else ((int(time.time() * 100) % 65000) + 1)
+
+        watermarked: List[np.ndarray] = []
+        frame_results: List[EmbedResult] = []
+        n_embedded = 0
+        n_skipped = 0
+        total_clips = 0
+        total_dsp_us = 0
+        total_rf_us = 0
+        total_retries = 0
+        total_pkts = 0
+
+        for idx, frame in enumerate(frames):
+            is_bit_frame = idx < n_bits
+            out_pcm, emb_res, rf_st = self.wireless_send_frame(
+                peer_mac=peer_mac,
+                session_id=sid,
+                frame_idx=idx,
+                total_frames=total_frames,
+                frame=frame,
+                embed=is_bit_frame,
+                echo_pcm=is_bit_frame,
+                pair=pairs[idx] if is_bit_frame else (0, 0),
+                bit=payload_bits[idx] if is_bit_frame else 0,
+                delta=delta,
+                max_distortion_limit=max_distortion_limit,
+            )
+            total_dsp_us += rf_st["dsp_us"]
+            total_rf_us += rf_st["rf_us"]
+            total_retries += rf_st["retries"]
+            total_pkts += rf_st["packets_sent"]
+            total_clips += rf_st["clip_count"]
+
+            if is_bit_frame and emb_res is not None:
+                frame_results.append(emb_res)
+                if emb_res.embedded and out_pcm is not None:
+                    n_embedded += 1
+                    watermarked.append(out_pcm)
+                else:
+                    n_skipped += 1
+                    watermarked.append(frame.copy())
+            else:
+                watermarked.append(frame.copy())
+
+        report = EmbedReport(
+            n_bits=n_bits,
+            n_embedded=n_embedded,
+            n_skipped=n_skipped,
+            clip_count=total_clips,
+            frame_results=frame_results,
+        )
+        hw_stats = {
+            **ping_info,
+            "transport": "espnow",
+            "peer_mac": format_mac_address(parse_mac_address(peer_mac)),
+            "session_id": sid,
+            "frames_sent": total_frames,
+            "packets_sent": total_pkts,
+            "retries": total_retries,
+            "total_proc_us": total_dsp_us,
+            "mean_proc_ms": round((total_dsp_us / max(1, n_bits)) / 1000.0, 3),
+            "total_proc_ms": round(total_dsp_us / 1000.0, 2),
+            "rf_ms_per_frame": round((total_rf_us / max(1, total_frames)) / 1000.0, 2),
+            "rf_total_ms": round(total_rf_us / 1000.0, 2),
+        }
+        return watermarked, report, hw_stats

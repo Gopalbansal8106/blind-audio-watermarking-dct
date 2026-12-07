@@ -41,6 +41,11 @@ document.addEventListener("DOMContentLoaded", () => {
   if (savedPeer) {
     document.getElementById("inputPeerUrl").value = savedPeer;
   }
+  const savedEspMac = localStorage.getItem("wm_esp_peer_mac");
+  if (savedEspMac) {
+    document.getElementById("inputEspPeerMac").value = savedEspMac;
+  }
+  refreshEspRxStatus();
 
   const urlParams = new URLSearchParams(window.location.search);
   const queryRole = urlParams.get("role");
@@ -299,8 +304,18 @@ async function handleFileUpload(event) {
 async function runPipeline() {
   const btn = document.getElementById("btnProcess");
   const engine = document.getElementById("selectEngine").value;
+  const peerMac = (document.getElementById("inputEspPeerMac")?.value || "").trim();
+  if (engine === "esp32_espnow" && !peerMac) {
+    setTransferMode("espnow");
+    alert("Enter or scan the Receiver ESP32 Peer MAC first (click 'Listen ESP-NOW' on Receiver, then 'Scan Peers').");
+    return;
+  }
   btn.disabled = true;
-  btn.innerText = engine === "esp32" ? "Running on ESP32..." : "Processing...";
+  btn.innerText = engine === "esp32_espnow"
+    ? "Embedding + RF Sending..."
+    : engine === "esp32"
+    ? "Running on ESP32..."
+    : "Processing...";
 
   const bandRaw = document.getElementById("selectBandHigh").value;
   const repsRaw = document.getElementById("selectRepetitions").value;
@@ -315,6 +330,7 @@ async function runPipeline() {
     frame_size: 2048,
     compute_engine: engine,
     esp32_port: document.getElementById("selectEspPortEnc").value,
+    peer_mac: peerMac,
   };
 
   try {
@@ -993,8 +1009,25 @@ async function sendMicChunkToBackend(samples) {
 }
 
 /* =========================================================
- * ESP32 USB Hardware Coprocessor Controls
+ * ESP32 USB Hardware Coprocessor & ESP-NOW Wireless Controls
  * ========================================================= */
+
+let espRxPollTimer = null;
+
+function setTransferMode(mode) {
+  const isEsp = mode === "espnow";
+  document.getElementById("txModeWifiBtn").classList.toggle("active", !isEsp);
+  document.getElementById("txModeEspNowBtn").classList.toggle("active", isEsp);
+  document.getElementById("wifiTransferControls").style.display = isEsp ? "none" : "flex";
+  document.getElementById("espNowTransferControls").style.display = isEsp ? "flex" : "none";
+
+  const sub = document.getElementById("transferBarSub");
+  if (isEsp) {
+    sub.innerHTML = "Stream watermarked frames directly over <strong>ESP-NOW RF</strong> (ESP32 #1 &rarr; ESP32 #2) with zero PC-to-PC Wi-Fi.";
+  } else {
+    sub.innerHTML = "Connect to the Receiver PC first, then send <strong>only</strong> the watermarked WAV + framing size. Original audio, key, and payload stay private here.";
+  }
+}
 
 function onEngineChange(scope) {
   const isEnc = scope === "enc";
@@ -1002,9 +1035,12 @@ function onEngineChange(scope) {
   const wrapEl = document.getElementById(isEnc ? "encEspPortWrap" : "decEspPortWrap");
   const telemetryEl = document.getElementById(isEnc ? "encHwTelemetry" : "decHwTelemetry");
 
-  if (selectEl.value === "esp32") {
+  if (selectEl.value === "esp32" || selectEl.value === "esp32_espnow") {
     wrapEl.style.display = "flex";
     refreshEsp32Ports();
+    if (isEnc && selectEl.value === "esp32_espnow") {
+      setTransferMode("espnow");
+    }
   } else {
     wrapEl.style.display = "none";
     telemetryEl.style.display = "none";
@@ -1012,13 +1048,8 @@ function onEngineChange(scope) {
 }
 
 function syncEspPort(sourceScope) {
-  const srcId = sourceScope === "enc" ? "selectEspPortEnc" : "selectEspPortDec";
-  const dstId = sourceScope === "enc" ? "selectEspPortDec" : "selectEspPortEnc";
-  const val = document.getElementById(srcId).value;
-  const dstEl = document.getElementById(dstId);
-  if (dstEl && Array.from(dstEl.options).some((o) => o.value === val)) {
-    dstEl.value = val;
-  }
+  // Intentionally allow Encoder (e.g. COM11) and Decoder (e.g. COM14) to target distinct ESP32 ports.
+  void sourceScope;
 }
 
 async function refreshEsp32Ports() {
@@ -1027,7 +1058,7 @@ async function refreshEsp32Ports() {
     const data = await res.json();
     const ports = data.ports || [];
 
-    ["selectEspPortEnc", "selectEspPortDec"].forEach((selId) => {
+    ["selectEspPortEnc", "selectEspPortDec"].forEach((selId, idx) => {
       const sel = document.getElementById(selId);
       if (!sel) return;
       const prev = sel.value;
@@ -1046,6 +1077,8 @@ async function refreshEsp32Ports() {
         });
         if (prev && ports.some((p) => p.device === prev)) {
           sel.value = prev;
+        } else if (idx === 1 && ports.length >= 2) {
+          sel.value = ports[1].device;
         } else if (data.default_port) {
           sel.value = data.default_port;
         }
@@ -1079,13 +1112,182 @@ async function pingEsp32Node(scope) {
       alert("ESP32 Ping Error: " + data.error);
     } else {
       statusEl.className = "badge ok";
-      statusEl.innerText = `${data.port} Ready (${data.cpu_mhz} MHz)`;
+      statusEl.innerText = `${data.port} Ready (${data.mac})`;
     }
   } catch (err) {
     statusEl.className = "badge warn";
     statusEl.innerText = "Error";
   } finally {
     btnEl.disabled = false;
+  }
+}
+
+async function discoverEsp32Peers() {
+  const port = document.getElementById("selectEspPortEnc").value;
+  const btn = document.getElementById("btnScanEspPeers");
+  const statusEl = document.getElementById("peerTransferStatus");
+  const badge = document.getElementById("senderConnBadge");
+
+  btn.disabled = true;
+  btn.innerText = "Scanning...";
+  statusEl.style.display = "block";
+  statusEl.className = "transfer-status";
+  statusEl.innerText = "Broadcasting ESP-NOW discovery scan...";
+
+  try {
+    const res = await fetch("/api/esp32/discover", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ port, scan_ms: 500 }),
+    });
+    const data = await res.json();
+    if (data.error) {
+      statusEl.className = "transfer-status err";
+      statusEl.innerText = data.error;
+      return;
+    }
+    const peers = data.peers || [];
+    if (peers.length === 0) {
+      statusEl.className = "transfer-status err";
+      statusEl.innerText = "No listening ESP32 peers found. Enable 'Listen ESP-NOW' on Receiver ESP32 first, or paste its MAC.";
+      return;
+    }
+    const best = peers[0];
+    document.getElementById("inputEspPeerMac").value = best.mac;
+    localStorage.setItem("wm_esp_peer_mac", best.mac);
+    badge.innerText = `ESP-NOW Peer: ${best.mac}`;
+    badge.classList.add("active");
+    statusEl.className = "transfer-status ok";
+    statusEl.innerText = `Found ${peers.length} ESP32 peer(s). Selected ${best.mac} (RSSI ${best.rssi} dBm, rx_ready=${best.rx_ready}).`;
+  } catch (err) {
+    statusEl.className = "transfer-status err";
+    statusEl.innerText = "Failed to scan ESP-NOW peers.";
+  } finally {
+    btn.disabled = false;
+    btn.innerText = "Scan Peers";
+  }
+}
+
+async function sendViaEspNow() {
+  const port = document.getElementById("selectEspPortEnc").value;
+  const peerMac = document.getElementById("inputEspPeerMac").value.trim();
+  const useAttacked = document.getElementById("chkSendAttackedEsp").checked;
+  const statusEl = document.getElementById("peerTransferStatus");
+  const badge = document.getElementById("senderConnBadge");
+  const btn = document.getElementById("btnSendEspNow");
+
+  if (!peerMac) {
+    statusEl.style.display = "block";
+    statusEl.className = "transfer-status err";
+    statusEl.innerText = "Enter Receiver ESP32 MAC or click 'Scan Peers' first.";
+    return;
+  }
+
+  localStorage.setItem("wm_esp_peer_mac", peerMac);
+  btn.disabled = true;
+  btn.innerText = "Transmitting RF...";
+  statusEl.style.display = "block";
+  statusEl.className = "transfer-status";
+  statusEl.innerText = `Sending watermarked audio via ESP-NOW (${port || "Auto"} -> ${peerMac})...`;
+
+  try {
+    const res = await fetch("/api/esp32/wireless-send", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ port, peer_mac: peerMac, use_attacked: useAttacked }),
+    });
+    const data = await res.json();
+    if (res.ok && data.status === "sent") {
+      badge.innerText = `ESP-NOW Sent -> ${data.peer_mac}`;
+      badge.classList.add("active");
+      statusEl.className = "transfer-status ok";
+      statusEl.innerText = `ESP-NOW transfer complete! ${data.frames_sent} frames (${data.packets_sent} packets, ${data.retries} retries) from ${data.src_mac} -> ${data.peer_mac} in ${data.rf_total_ms} ms (${data.rf_ms_per_frame} ms/f).`;
+    } else {
+      statusEl.className = "transfer-status err";
+      statusEl.innerText = data.error || "ESP-NOW transfer failed.";
+    }
+  } catch (err) {
+    statusEl.className = "transfer-status err";
+    statusEl.innerText = "Network error while triggering ESP-NOW transfer.";
+  } finally {
+    btn.disabled = false;
+    btn.innerText = "Send via ESP-NOW";
+  }
+}
+
+async function toggleEspRxListener() {
+  const btn = document.getElementById("btnToggleEspRx");
+  const port = document.getElementById("selectEspPortDec").value;
+  btn.disabled = true;
+
+  try {
+    const stRes = await fetch("/api/esp32/rx/status");
+    const st = await stRes.json();
+
+    if (st.running) {
+      await fetch("/api/esp32/rx/stop", { method: "POST" });
+      if (espRxPollTimer) {
+        clearInterval(espRxPollTimer);
+        espRxPollTimer = null;
+      }
+      refreshEspRxStatus();
+    } else {
+      const startRes = await fetch("/api/esp32/rx/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ port }),
+      });
+      const startData = await startRes.json();
+      if (startData.error) {
+        alert("ESP-NOW Listener Error: " + startData.error);
+      } else {
+        if (!espRxPollTimer) {
+          espRxPollTimer = setInterval(refreshEspRxStatus, 1000);
+        }
+        refreshEspRxStatus();
+      }
+    }
+  } catch (err) {
+    console.error("Failed toggling ESP-NOW RX listener:", err);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function refreshEspRxStatus() {
+  try {
+    const res = await fetch("/api/esp32/rx/status");
+    const st = await res.json();
+    const btn = document.getElementById("btnToggleEspRx");
+    const badge = document.getElementById("decEspRxBadge");
+    if (!btn || !badge) return;
+
+    if (st.running) {
+      btn.innerText = "Stop Listener";
+      badge.style.display = "inline-block";
+      badge.className = "badge ok";
+      const prog = st.total_frames > 0 ? ` · ${st.frames_rx}/${st.total_frames} frames` : "";
+      const rssi = st.last_rssi !== null ? ` (${st.last_rssi} dBm)` : "";
+      badge.innerText = `RX @ ${st.port} (${st.mac})${prog}${rssi}`;
+      if (!espRxPollTimer) {
+        espRxPollTimer = setInterval(refreshEspRxStatus, 1000);
+      }
+    } else {
+      btn.innerText = "Listen ESP-NOW";
+      if (st.last_error) {
+        badge.style.display = "inline-block";
+        badge.className = "badge warn";
+        badge.innerText = `RX Stopped: ${st.last_error}`;
+      } else {
+        badge.style.display = "none";
+      }
+      if (espRxPollTimer) {
+        clearInterval(espRxPollTimer);
+        espRxPollTimer = null;
+      }
+    }
+  } catch (err) {
+    // ignore transient poll failure
   }
 }
 
@@ -1098,7 +1300,9 @@ function renderHwTelemetry(elementId, hwStats, isEncoder) {
     return;
   }
   el.style.display = "inline-block";
-  if (isEncoder) {
+  if (hwStats.transport === "espnow") {
+    el.innerText = `ESP32 ESP-NOW @ ${hwStats.port} (${hwStats.mac} -> ${hwStats.peer_mac}) · Embed ${hwStats.embed_ms_per_frame} ms/f · RF ${hwStats.rf_ms_per_frame} ms/f · ${hwStats.frames_sent} frames (${hwStats.retries} retries)`;
+  } else if (isEncoder) {
     el.innerText = `ESP32 @ ${hwStats.port} (${hwStats.cpu_mhz} MHz) · Embed ${hwStats.embed_ms_per_frame} ms/f · Extract ${hwStats.extract_ms_per_frame} ms/f · Total ${hwStats.total_proc_ms} ms`;
   } else {
     el.innerText = `ESP32 @ ${hwStats.port} (${hwStats.cpu_mhz} MHz) · Extract ${hwStats.mean_proc_ms} ms/f · Total ${hwStats.total_proc_ms} ms`;

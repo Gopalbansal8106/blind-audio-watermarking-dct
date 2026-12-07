@@ -43,6 +43,9 @@ class _FakeSerialPort:
         self.corrupt_crc = corrupt_crc
         self._rx = bytearray()
         self._tx = bytearray()
+        self._rx_enabled = False
+        self._rx_queue = []
+        self._shared_bus = None
 
     def open(self) -> None:
         self.is_open = True
@@ -127,6 +130,47 @@ class _FakeSerialPort:
                 b_mag = float(abs(coeffs[j]))
                 reply = struct.pack("<BfffI", ext.bit, float(ext.confidence), a_mag, b_mag, 5800)
                 self._enqueue_packet("x", reply)
+            elif cmd == "D":
+                mac_b = bytes([0xB0, 0xCB, 0xD8, 0x09, 0xB2, 0xD0])
+                peer_entry = mac_b + struct.pack("<bBH", -41, 1, 15)
+                self._enqueue_packet("d", bytes([1]) + peer_entry)
+            elif cmd == "R":
+                self._rx_enabled = bool(payload[0])
+                mac_b = bytes([0xB0, 0xCB, 0xD8, 0x09, 0xB2, 0xD0])
+                self._enqueue_packet("r", bytes([1 if self._rx_enabled else 0]) + mac_b + bytes([len(self._rx_queue)]))
+            elif cmd == "F":
+                if not self._rx_queue:
+                    self._enqueue_packet("f", b"\x00\x00")
+                else:
+                    item = self._rx_queue.pop(0)
+                    sid, fidx, tot, rssi, n, pcm_bytes = item
+                    hdr = struct.pack("<BHHHbH", 1, sid, fidx, tot, rssi, n)
+                    self._enqueue_packet("f", hdr + pcm_bytes)
+            elif cmd == "W":
+                sid, fidx, tot, flags, i, j, bit, delta, max_dist, n = struct.unpack(
+                    "<HHHBHHBffH", payload[6:28]
+                )
+                pcm = np.frombuffer(payload[28:], dtype="<i2").astype(np.float64) / 32768.0
+                if flags & 0x01:
+                    coeffs = dct2(pcm)
+                    new_coeffs, emb_res = embed_bit_in_frame(
+                        coeffs, (i, j), bit, delta=delta, max_distortion_limit=max_dist
+                    )
+                    out_f = idct2(new_coeffs) if emb_res.embedded else pcm
+                    dist = float(emb_res.distortion)
+                    emb_flag = 1 if emb_res.embedded else 0
+                else:
+                    out_f = pcm
+                    dist = 0.0
+                    emb_flag = 0
+                out_pcm = np.clip(np.round(out_f * 32767.0), -32768, 32767).astype("<i2")
+                if self._shared_bus is not None:
+                    self._shared_bus.append((sid, fidx, tot, -42, n, out_pcm.tobytes()))
+                reply_hdr = struct.pack("<BIIBHfHB", 0, 12500, 19000, 0, 19, dist, 0, emb_flag)
+                if flags & 0x02:
+                    self._enqueue_packet("w", reply_hdr + out_pcm.tobytes())
+                else:
+                    self._enqueue_packet("w", reply_hdr)
 
 
 def test_crc16_ccitt_known_vector():
@@ -255,3 +299,80 @@ def test_flask_esp32_routes_and_compute_engine(tmp_path, monkeypatch):
     assert dec_data["hw_stats"]["port"] == "COM11"
     assert dec_data["extracted_payload"] == payload_str
     assert dec_data["eval_ber"] == 0.0
+
+
+def test_espnow_bridge_and_flask_wireless_routes(tmp_path, monkeypatch):
+    in_dir = tmp_path / "input"
+    out_dir = tmp_path / "output"
+    in_dir.mkdir()
+    out_dir.mkdir()
+
+    monkeypatch.setattr(web_module, "INPUT_DIR", str(in_dir))
+    monkeypatch.setattr(web_module, "OUTPUT_DIR", str(out_dir))
+
+    rng = np.random.default_rng(99)
+    samples = (rng.standard_normal(44100 * 2) * 0.25).astype(np.float64)
+    save_wav(str(in_dir / "sample.wav"), samples, 44100)
+
+    shared_rf_bus = []
+    tx_fake = _FakeSerialPort()
+    rx_fake = _FakeSerialPort()
+    tx_fake._shared_bus = shared_rf_bus
+    rx_fake._rx_queue = shared_rf_bus
+
+    fake_ports = [
+        {"device": "COM11", "description": "ESP32 TX", "hwid": "USB", "is_usb": True},
+        {"device": "COM14", "description": "ESP32 RX", "hwid": "USB", "is_usb": True},
+    ]
+    monkeypatch.setattr(web_module, "list_serial_ports", lambda: fake_ports)
+    monkeypatch.setattr(
+        "audio_watermarking.esp32_bridge.serial.serial_for_url",
+        lambda url, do_not_open=True: rx_fake if "COM14" in url else tx_fake,
+    )
+
+    client = web_module.app.test_client()
+
+    res_disc = client.post("/api/esp32/discover", json={"port": "COM11", "scan_ms": 200})
+    assert res_disc.status_code == 200
+    peers = res_disc.get_json()["peers"]
+    assert peers[0]["mac"] == "b0:cb:d8:09:b2:d0"
+    assert peers[0]["rx_ready"] is True
+
+    payload_str = "10110010101011001110010110011011"
+    res_proc = client.post("/api/process", json={
+        "filename": "sample.wav",
+        "key": "espnow-key",
+        "payload": payload_str,
+        "delta": 0.1,
+        "band_high": 256,
+        "repetitions": 1,
+        "compute_engine": "esp32_espnow",
+        "esp32_port": "COM11",
+        "peer_mac": "b0:cb:d8:09:b2:d0",
+    })
+    assert res_proc.status_code == 200
+    pj = res_proc.get_json()
+    assert pj["hw_stats"]["transport"] == "espnow"
+    assert pj["hw_stats"]["peer_mac"] == "b0:cb:d8:09:b2:d0"
+    assert pj["ber"] == 0.0
+    assert len(shared_rf_bus) == pj["total_frames"]
+
+    # Receiver ESP32 pops wirelessly transferred frames over COM14 and reconstructs WAV
+    with ESP32Watermarker("COM14") as rx_esp:
+        rx_state = rx_esp.set_rx_mode(True)
+        assert rx_state["rx_enabled"] is True
+        rx_frames = []
+        while True:
+            pkt = rx_esp.fetch_rx_frame()
+            if pkt is None:
+                break
+            rx_frames.append(pkt["frame"])
+        assert len(rx_frames) == pj["total_frames"]
+
+    res_send = client.post("/api/esp32/wireless-send", json={
+        "port": "COM11",
+        "peer_mac": "b0:cb:d8:09:b2:d0",
+        "use_attacked": False,
+    })
+    assert res_send.status_code == 200
+    assert res_send.get_json()["status"] == "sent"
