@@ -71,6 +71,7 @@ struct RxFrameSlot {
   uint16_t total_frames;
   uint16_t n_samples;
   int8_t rssi;
+  uint8_t meta_byte;
   uint8_t *data;
 };
 
@@ -83,6 +84,7 @@ static uint16_t rx_asm_total_frames = 0;
 static uint16_t rx_asm_n_samples = 0;
 static uint8_t rx_asm_total_chunks = 0;
 static int8_t rx_asm_rssi = 0;
+static uint8_t rx_asm_meta = 0;
 static uint64_t rx_asm_mask = 0;
 
 static RxFrameSlot rx_slots[RX_SLOTS];
@@ -545,6 +547,7 @@ static void on_espnow_recv(const esp_now_recv_info_t *info, const uint8_t *data,
           memcpy(&rx_asm_buf[offset], &data[16], plen);
           rx_asm_mask |= (1ULL << cidx);
           rx_asm_rssi = rssi;
+          rx_asm_meta = data[15];
 
           uint64_t fmask = full_chunk_mask(tot_chunks);
           if (rx_asm_mask == fmask) {
@@ -555,6 +558,7 @@ static void on_espnow_recv(const esp_now_recv_info_t *info, const uint8_t *data,
               slot.total_frames = tot_frames;
               slot.n_samples = n_samp;
               slot.rssi = rssi;
+              slot.meta_byte = rx_asm_meta;
               memcpy(slot.data, rx_asm_buf, 2 * n_samp);
               rx_q_tail = (uint8_t)((rx_q_tail + 1) % RX_SLOTS);
               rx_q_count++;
@@ -866,6 +870,7 @@ static void handle_fetch_rx_frame() {
   uint16_t fidx = 0;
   uint16_t tot_frames = 0;
   int8_t rssi = 0;
+  uint8_t meta_byte = 0;
   uint16_t n = 0;
   uint8_t rem = 0;
 
@@ -877,8 +882,9 @@ static void handle_fetch_rx_frame() {
     fidx = slot.frame_idx;
     tot_frames = slot.total_frames;
     rssi = slot.rssi;
+    meta_byte = slot.meta_byte;
     n = slot.n_samples;
-    memcpy(&tx_payload[10], slot.data, 2 * n);
+    memcpy(&tx_payload[11], slot.data, 2 * n);
     rx_q_head = (uint8_t)((rx_q_head + 1) % RX_SLOTS);
     rx_q_count--;
     rem = rx_q_count;
@@ -899,7 +905,8 @@ static void handle_fetch_rx_frame() {
   write_u16(&tx_payload[5], tot_frames);
   tx_payload[7] = (uint8_t)rssi;
   write_u16(&tx_payload[8], n);
-  send_packet('f', tx_payload, (uint16_t)(10 + 2 * n));
+  tx_payload[10] = meta_byte;
+  send_packet('f', tx_payload, (uint16_t)(11 + 2 * n));
   digitalWrite(LED_PIN, LOW);
 }
 
@@ -996,7 +1003,7 @@ static void handle_wireless_send(const uint8_t *pl, uint16_t len) {
       rf_pkt[12] = c;
       rf_pkt[13] = total_chunks;
       rf_pkt[14] = plen;
-      rf_pkt[15] = 0;
+      rf_pkt[15] = (uint8_t)((flags >> 2) & 0x3F);
       memcpy(&rf_pkt[16], &raw_pcm[off], plen);
       send_rf_blocking(peer_mac, rf_pkt, (size_t)(16 + plen), 20);
       pkts_sent++;

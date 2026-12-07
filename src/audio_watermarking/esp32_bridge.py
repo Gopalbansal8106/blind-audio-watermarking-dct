@@ -56,6 +56,24 @@ def format_mac_address(mac_bytes: bytes) -> str:
     return ":".join(f"{b:02x}" for b in mac_bytes[:6])
 
 
+_BAND_HIGH_TO_CODE = {64: 1, 128: 2, 256: 3, 512: 4, 1024: 5}
+_CODE_TO_BAND_HIGH = {v: k for k, v in _BAND_HIGH_TO_CODE.items()}
+
+
+def _encode_framing_meta(band_high: int, repetitions: int) -> int:
+    """Pack public (band_high, repetitions) into 6 bits for RF header."""
+    b_code = _BAND_HIGH_TO_CODE.get(int(band_high), 0)
+    r_code = int(repetitions) if 1 <= int(repetitions) <= 7 else 0
+    return ((r_code & 0x07) << 3) | (b_code & 0x07)
+
+
+def _decode_framing_meta(meta_byte: int) -> Tuple[Optional[int], Optional[int]]:
+    """Decode public (band_high, repetitions) from 6-bit RF header field."""
+    b_code = meta_byte & 0x07
+    r_code = (meta_byte >> 3) & 0x07
+    return _CODE_TO_BAND_HIGH.get(b_code), (r_code if 1 <= r_code <= 7 else None)
+
+
 def list_serial_ports(include_bluetooth: bool = False) -> List[Dict[str, str]]:
     """List available serial ports, prioritizing USB-UART bridges (ESP32)."""
     ports = []
@@ -241,8 +259,16 @@ class ESP32Watermarker:
         n = len(frame)
         pcm16 = np.clip(np.round(frame * 32767.0), -32768, 32767).astype("<i2")
         header = struct.pack("<HHH", int(pair[0]), int(pair[1]), n)
-        self._send_packet("X", header + pcm16.tobytes())
-        pl = self._recv_packet("x")
+        for attempt in range(2):
+            try:
+                self._send_packet("X", header + pcm16.tobytes())
+                pl = self._recv_packet("x")
+                break
+            except ESP32ProtocolError:
+                if attempt == 1:
+                    raise
+                self._ser.reset_input_buffer()
+                time.sleep(0.02)
         if len(pl) != 17:
             raise ESP32ProtocolError(f"Unexpected extract reply length {len(pl)}.")
 
@@ -402,19 +428,22 @@ class ESP32Watermarker:
         has_frame = bool(pl[0])
         if not has_frame:
             return None
-        if len(pl) < 10:
+        if len(pl) < 11:
             raise ESP32ProtocolError("Truncated wireless frame header from ESP32.")
-        _, sid, fidx, tot_frames, rssi, n = struct.unpack("<BHHHbH", pl[:10])
-        pcm_bytes = pl[10:]
+        _, sid, fidx, tot_frames, rssi, n, meta_byte = struct.unpack("<BHHHbHB", pl[:11])
+        pcm_bytes = pl[11:]
         if len(pcm_bytes) != 2 * n:
             raise ESP32ProtocolError(f"Wireless frame PCM length {len(pcm_bytes)} != {2 * n}.")
         frame = np.frombuffer(pcm_bytes, dtype="<i2").astype(np.float64) / 32768.0
+        band_high, reps = _decode_framing_meta(meta_byte)
         return {
             "session_id": int(sid),
             "frame_idx": int(fidx),
             "total_frames": int(tot_frames),
             "rssi": int(rssi),
             "n_samples": int(n),
+            "band_high": band_high,
+            "repetitions": reps,
             "frame": frame,
         }
 
@@ -431,12 +460,15 @@ class ESP32Watermarker:
         bit: int = 0,
         delta: float = 0.1,
         max_distortion_limit: float = 100.0,
+        band_high: int = 0,
+        repetitions: int = 0,
     ) -> Tuple[Optional[np.ndarray], Optional[EmbedResult], Dict[str, object]]:
         """Optionally embed one frame on ESP32 and reliably transmit via ESP-NOW RF."""
         mac_bytes = parse_mac_address(peer_mac)
         n = len(frame)
         pcm16 = np.clip(np.round(frame * 32767.0), -32768, 32767).astype("<i2")
-        flags = (0x01 if embed else 0) | (0x02 if echo_pcm else 0)
+        meta = _encode_framing_meta(band_high, repetitions)
+        flags = (0x01 if embed else 0) | (0x02 if echo_pcm else 0) | ((meta & 0x3F) << 2)
         header = mac_bytes + struct.pack(
             "<HHHBHHBffH",
             int(session_id) & 0xFFFF,
@@ -502,6 +534,8 @@ class ESP32Watermarker:
         delta: float = 0.1,
         max_distortion_limit: float = 100.0,
         session_id: Optional[int] = None,
+        band_high: int = 0,
+        repetitions: int = 0,
     ) -> Tuple[List[np.ndarray], EmbedReport, Dict[str, object]]:
         """Embed watermark on ESP32 #1 and stream all audio frames over ESP-NOW to ESP32 #2."""
         n_bits = len(payload_bits)
@@ -538,6 +572,8 @@ class ESP32Watermarker:
                 bit=payload_bits[idx] if is_bit_frame else 0,
                 delta=delta,
                 max_distortion_limit=max_distortion_limit,
+                band_high=band_high,
+                repetitions=repetitions,
             )
             total_dsp_us += rf_st["dsp_us"]
             total_rf_us += rf_st["rf_us"]

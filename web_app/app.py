@@ -156,9 +156,16 @@ def _esp32_rx_poll_loop(port: str, stop_ev: threading.Event) -> None:
                 "n_samples": n_samp,
                 "rssi_sum": 0,
                 "count": 0,
+                "band_high": pkt.get("band_high"),
+                "repetitions": pkt.get("repetitions"),
                 "t0": time.monotonic(),
             }
             sessions[sid] = sess
+
+        if pkt.get("band_high"):
+            sess["band_high"] = pkt["band_high"]
+        if pkt.get("repetitions"):
+            sess["repetitions"] = pkt["repetitions"]
 
         if fidx not in sess["frames"]:
             sess["frames"][fidx] = pkt["frame"]
@@ -185,6 +192,8 @@ def _esp32_rx_poll_loop(port: str, stop_ev: threading.Event) -> None:
             received_at = datetime.now().strftime("%H:%M:%S")
             fname = f"espnow_session_{sid}.wav"
             sender_label = f"ESP32 ESP-NOW ({port}, avg {avg_rssi} dBm)"
+            eff_band_high = sess.get("band_high") or received_session["band_high"]
+            eff_reps = sess.get("repetitions") or received_session.get("repetitions", 1)
 
             received_session.update({
                 "has_file": True,
@@ -194,6 +203,8 @@ def _esp32_rx_poll_loop(port: str, stop_ev: threading.Event) -> None:
                 "received_at": received_at,
                 "duration_s": round(meta.duration_s, 2),
                 "frame_size": n_samp,
+                "band_high": eff_band_high,
+                "repetitions": eff_reps,
                 "frames": frames_split,
                 "pairs": [],
                 "extract_report": None,
@@ -208,9 +219,9 @@ def _esp32_rx_poll_loop(port: str, stop_ev: threading.Event) -> None:
                 "duration_s": received_session["duration_s"],
                 "frame_size": n_samp,
                 "band_low": received_session["band_low"],
-                "band_high": received_session["band_high"],
+                "band_high": eff_band_high,
                 "n_bits": received_session["n_bits"],
-                "repetitions": received_session.get("repetitions", 1),
+                "repetitions": eff_reps,
                 "bytes_received": os.path.getsize(recv_path),
                 "avg_rssi": avg_rssi,
                 "transfer_ms": transfer_ms,
@@ -629,6 +640,8 @@ def process_audio():
                     payload_bits=encoded_bits,
                     delta=delta,
                     max_distortion_limit=distortion_limit,
+                    band_high=band_high,
+                    repetitions=repetitions,
                 )
 
             wm_frames, embed_rep, tx_hw = _with_esp32_port(port, _do_espnow_tx)

@@ -143,13 +143,14 @@ class _FakeSerialPort:
                     self._enqueue_packet("f", b"\x00\x00")
                 else:
                     item = self._rx_queue.pop(0)
-                    sid, fidx, tot, rssi, n, pcm_bytes = item
-                    hdr = struct.pack("<BHHHbH", 1, sid, fidx, tot, rssi, n)
+                    sid, fidx, tot, rssi, n, meta_b, pcm_bytes = item
+                    hdr = struct.pack("<BHHHbHB", 1, sid, fidx, tot, rssi, n, meta_b)
                     self._enqueue_packet("f", hdr + pcm_bytes)
             elif cmd == "W":
                 sid, fidx, tot, flags, i, j, bit, delta, max_dist, n = struct.unpack(
                     "<HHHBHHBffH", payload[6:28]
                 )
+                meta_b = (flags >> 2) & 0x3F
                 pcm = np.frombuffer(payload[28:], dtype="<i2").astype(np.float64) / 32768.0
                 if flags & 0x01:
                     coeffs = dct2(pcm)
@@ -165,7 +166,7 @@ class _FakeSerialPort:
                     emb_flag = 0
                 out_pcm = np.clip(np.round(out_f * 32767.0), -32768, 32767).astype("<i2")
                 if self._shared_bus is not None:
-                    self._shared_bus.append((sid, fidx, tot, -42, n, out_pcm.tobytes()))
+                    self._shared_bus.append((sid, fidx, tot, -42, n, meta_b, out_pcm.tobytes()))
                 reply_hdr = struct.pack("<BIIBHfHB", 0, 12500, 19000, 0, 19, dist, 0, emb_flag)
                 if flags & 0x02:
                     self._enqueue_packet("w", reply_hdr + out_pcm.tobytes())
@@ -362,12 +363,18 @@ def test_espnow_bridge_and_flask_wireless_routes(tmp_path, monkeypatch):
         rx_state = rx_esp.set_rx_mode(True)
         assert rx_state["rx_enabled"] is True
         rx_frames = []
+        rx_band = None
+        rx_reps = None
         while True:
             pkt = rx_esp.fetch_rx_frame()
             if pkt is None:
                 break
             rx_frames.append(pkt["frame"])
+            rx_band = pkt["band_high"]
+            rx_reps = pkt["repetitions"]
         assert len(rx_frames) == pj["total_frames"]
+        assert rx_band == 256
+        assert rx_reps == 1
 
     res_send = client.post("/api/esp32/wireless-send", json={
         "port": "COM11",
