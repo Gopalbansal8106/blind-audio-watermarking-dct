@@ -148,6 +148,26 @@
             </div>
           </div>
 
+          <!-- DSP Compute Engine Strip (Python CPU vs ESP32 USB Hardware) -->
+          <div class="dsp-engine-strip">
+            <div class="dsp-engine-left">
+              <span class="dsp-engine-label">DSP Compute Engine</span>
+              <select id="selectEngine" class="form-control dsp-engine-select" onchange="onEngineChange('enc')">
+                <option value="python" selected>Python CPU (NumPy/SciPy)</option>
+                <option value="esp32">ESP32 Hardware (USB Serial)</option>
+              </select>
+              <div class="dsp-esp-controls" id="encEspPortWrap" style="display: none;">
+                <select id="selectEspPortEnc" class="form-control dsp-port-select" onchange="syncEspPort('enc')">
+                  <option value="">Auto-detect USB...</option>
+                </select>
+                <button type="button" class="btn-secondary" onclick="refreshEsp32Ports()">Refresh</button>
+                <button type="button" class="btn-secondary" id="btnPingEspEnc" onclick="pingEsp32Node('enc')">Test ESP32</button>
+                <span class="badge" id="encEspStatus">Standby</span>
+              </div>
+            </div>
+            <div class="hw-telemetry" id="encHwTelemetry" style="display: none;"></div>
+          </div>
+
         </div>
       </section>
 
@@ -426,6 +446,26 @@
               Blindly Extract
             </button>
           </div>
+        </div>
+
+        <!-- Receiver DSP Compute Engine Strip -->
+        <div class="dsp-engine-strip" style="margin-top: 14px;">
+          <div class="dsp-engine-left">
+            <span class="dsp-engine-label">Decoder Compute Engine</span>
+            <select id="decSelectEngine" class="form-control dsp-engine-select" onchange="onEngineChange('dec')">
+              <option value="python" selected>Python CPU (NumPy/SciPy)</option>
+              <option value="esp32">ESP32 Hardware (USB Serial)</option>
+            </select>
+            <div class="dsp-esp-controls" id="decEspPortWrap" style="display: none;">
+              <select id="selectEspPortDec" class="form-control dsp-port-select" onchange="syncEspPort('dec')">
+                <option value="">Auto-detect USB...</option>
+              </select>
+              <button type="button" class="btn-secondary" onclick="refreshEsp32Ports()">Refresh</button>
+              <button type="button" class="btn-secondary" id="btnPingEspDec" onclick="pingEsp32Node('dec')">Test ESP32</button>
+              <span class="badge" id="decEspStatus">Standby</span>
+            </div>
+          </div>
+          <div class="hw-telemetry" id="decHwTelemetry" style="display: none;"></div>
         </div>
       </section>
 

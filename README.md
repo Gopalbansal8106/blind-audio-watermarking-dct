@@ -100,6 +100,21 @@ To test the entire 2-PC flow on **one laptop**:
 
 ---
 
+## ESP32 Hardware Acceleration (USB Coprocessor)
+
+You can offload per-frame orthonormal DCT-II / IDCT-II and pairwise bit embedding or blind extraction onto a physical **ESP32** (`ESP32-D0WD-V3` or compatible) connected over USB Serial (`921600` baud, CRC-16-CCITT framed packets):
+
+1. **Flash firmware** (requires Arduino IDE or `arduino-cli` with `esp32:esp32` core):
+   ```powershell
+   arduino-cli compile --fqbn esp32:esp32:esp32 esp32/watermark_dsp_node/watermark_dsp_node.ino
+   arduino-cli upload -p COM11 --fqbn esp32:esp32:esp32 esp32/watermark_dsp_node/watermark_dsp_node.ino
+   ```
+   *(Replace `COM11` with your board's USB COM port.)*
+2. In **Encoder Workbench** (`DSP Compute Engine`) or **PC #2 Blind Decoder** (`Decoder Compute Engine`), switch from **Python CPU (NumPy/SciPy)** to **ESP32 Hardware (USB Serial)**.
+3. Select the USB COM port (or leave auto-detected), click **Test ESP32** to verify chip MHz/heap/MAC telemetry, then run **Embed & Extract** or **Blindly Extract** — the dashboard displays live hardware per-frame compute timing (`ms/f`).
+
+---
+
 ## Algorithm & Auto Band Selection
 
 ### Embedding
@@ -157,7 +172,11 @@ audio-watermarking/
 │   ├── metrics.py                 ← SNR, BER (with erasure mask), NC
 │   ├── attacks.py                 ← AWGN, gain, resample, MP3
 │   ├── experiments.py             ← sweep runner + CSV + plots
-│   └── cli.py                     ← command-line interface
+│   ├── cli.py                     ← command-line interface
+│   └── esp32_bridge.py            ← PySerial CRC-16 USB coprocessor bridge
+├── esp32/
+│   └── watermark_dsp_node/
+│       └── watermark_dsp_node.ino ← ESP32 float32 Makhoul DCT-II + embed/extract firmware
 ├── web_app/
 │   ├── app.py                     ← Flask + Socket.IO 2-PC server & Auto selector
 │   ├── templates/index.html       ← 3-role dashboard UI
@@ -173,7 +192,8 @@ audio-watermarking/
 │   ├── test_integration.py
 │   ├── test_attacks.py
 │   ├── test_cli_and_experiments.py
-│   └── test_web_app.py
+│   ├── test_web_app.py
+│   └── test_esp32_bridge.py
 ├── data/
 │   ├── input/                     ← input clips (.wav ignored by git)
 │   └── output/                    ← watermarked & received WAVs (ignored by git)

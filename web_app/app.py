@@ -37,6 +37,7 @@ if SRC_DIR not in sys.path:
 from audio_watermarking.audio_io import AudioFormatError, generate_test_tone, load_wav, save_wav
 from audio_watermarking.attacks import awgn, gain_change, resample_roundtrip
 from audio_watermarking.embedder import embed_payload, repeat_payload
+from audio_watermarking.esp32_bridge import ESP32ProtocolError, ESP32Watermarker, list_serial_ports
 from audio_watermarking.extractor import (
     decode_repeated_report,
     extract_bit_from_frame,
@@ -46,6 +47,17 @@ from audio_watermarking.framing import reconstruct, split_frames
 from audio_watermarking.key_sequence import KeySequenceError, generate_pairs
 from audio_watermarking.metrics import ber, normalized_correlation, snr_db
 from audio_watermarking.transforms import dct2
+
+
+def _resolve_esp32_port(requested_port: str) -> str:
+    """Resolve an explicit COM port or auto-select the first connected USB ESP32."""
+    port = (requested_port or "").strip()
+    if port and port.lower() != "auto":
+        return port
+    ports = list_serial_ports()
+    if not ports:
+        raise ValueError("No ESP32 USB serial port detected. Connect the ESP32 and click Refresh.")
+    return str(ports[0]["device"])
 
 app = Flask(
     __name__,
@@ -316,6 +328,11 @@ def process_audio():
     band_low = int(data.get("band_low", 8))
     raw_band_high = data.get("band_high", "auto")
     raw_repetitions = data.get("repetitions", "auto")
+    compute_engine = str(data.get("compute_engine", "python")).strip().lower()
+    esp32_port = str(data.get("esp32_port", "")).strip()
+
+    if compute_engine not in ("python", "esp32"):
+        return jsonify({"error": f"Unsupported compute_engine: {compute_engine}"}), 400
 
     auto_band = str(raw_band_high).lower() == "auto"
     auto_reps = str(raw_repetitions).lower() == "auto"
@@ -384,24 +401,68 @@ def process_audio():
     except KeySequenceError as exc:
         return jsonify({"error": str(exc)}), 400
 
-    wm_frames, embed_rep = embed_payload(
-        frames, pairs, encoded_bits, delta=delta, max_distortion_limit=distortion_limit
-    )
-
-    wm_samples = reconstruct(wm_frames, orig_len)
     wm_path = os.path.join(OUTPUT_DIR, "dashboard_watermarked.wav")
-    clip_count = save_wav(wm_path, wm_samples, 44100)
-
     orig_path = os.path.join(OUTPUT_DIR, "dashboard_original.wav")
-    save_wav(orig_path, samples, 44100)
+    hw_stats = None
 
-    # Reload from actual 16-bit PCM WAV so extraction reflects real WAV quantisation
-    reloaded_wm, _, _ = load_wav(wm_path, expected_sr=44100)
-    reloaded_frames, _ = split_frames(reloaded_wm, frame_size)
+    if compute_engine == "esp32":
+        try:
+            port = _resolve_esp32_port(esp32_port)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
 
-    raw_extract_rep = extract_payload(
-        reloaded_frames, pairs, total_embed_bits, confidence_threshold=0.0
-    )
+        try:
+            with ESP32Watermarker(port) as esp:
+                wm_frames, embed_rep, embed_hw = esp.embed_payload(
+                    frames,
+                    pairs,
+                    encoded_bits,
+                    delta=delta,
+                    max_distortion_limit=distortion_limit,
+                )
+                wm_samples = reconstruct(wm_frames, orig_len)
+                clip_count = save_wav(wm_path, wm_samples, 44100)
+                save_wav(orig_path, samples, 44100)
+
+                # Reload from actual 16-bit PCM WAV so extraction reflects real WAV quantisation
+                reloaded_wm, _, _ = load_wav(wm_path, expected_sr=44100)
+                reloaded_frames, _ = split_frames(reloaded_wm, frame_size)
+
+                raw_extract_rep, extract_hw = esp.extract_payload(
+                    reloaded_frames, pairs, total_embed_bits, confidence_threshold=0.0
+                )
+        except (ESP32ProtocolError, OSError, ValueError) as exc:
+            return jsonify({"error": f"ESP32 hardware error ({port}): {exc}"}), 502
+
+        hw_stats = {
+            "engine": "esp32",
+            "port": embed_hw["port"],
+            "cpu_mhz": embed_hw["cpu_mhz"],
+            "mac": embed_hw["mac"],
+            "free_heap": extract_hw["free_heap"],
+            "embed_ms_per_frame": embed_hw["mean_proc_ms"],
+            "extract_ms_per_frame": extract_hw["mean_proc_ms"],
+            "total_proc_ms": round(
+                float(embed_hw["total_proc_ms"]) + float(extract_hw["total_proc_ms"]), 2
+            ),
+        }
+    else:
+        wm_frames, embed_rep = embed_payload(
+            frames, pairs, encoded_bits, delta=delta, max_distortion_limit=distortion_limit
+        )
+
+        wm_samples = reconstruct(wm_frames, orig_len)
+        clip_count = save_wav(wm_path, wm_samples, 44100)
+        save_wav(orig_path, samples, 44100)
+
+        # Reload from actual 16-bit PCM WAV so extraction reflects real WAV quantisation
+        reloaded_wm, _, _ = load_wav(wm_path, expected_sr=44100)
+        reloaded_frames, _ = split_frames(reloaded_wm, frame_size)
+
+        raw_extract_rep = extract_payload(
+            reloaded_frames, pairs, total_embed_bits, confidence_threshold=0.0
+        )
+
     extract_rep = decode_repeated_report(raw_extract_rep, n_bits, repetitions)
     erasure_mask = [br.is_erasure for br in extract_rep.bit_results]
 
@@ -464,6 +525,8 @@ def process_audio():
         "snr_db": round(float(current_snr), 2) if not np.isinf(current_snr) else 999.0,
         "ber": round(float(current_ber), 4),
         "nc": round(float(current_nc), 4),
+        "compute_engine": compute_engine,
+        "hw_stats": hw_stats,
         "bit_cards": bit_cards,
     })
 
@@ -921,6 +984,8 @@ def blind_decode():
     repetitions = int(received_session.get("repetitions", 1))
     conf_thresh = 0.0
     reference_payload = ""
+    compute_engine = "python"
+    esp32_port = ""
 
     if request.files and "file" in request.files and request.files["file"].filename:
         up_file = request.files["file"]
@@ -932,6 +997,8 @@ def blind_decode():
         repetitions = int(request.form.get("repetitions", 1))
         conf_thresh = float(request.form.get("confidence_threshold", 0.0))
         reference_payload = str(request.form.get("reference_payload", "")).strip()
+        compute_engine = str(request.form.get("compute_engine", "python")).strip().lower()
+        esp32_port = str(request.form.get("esp32_port", "")).strip()
 
         recv_path = os.path.join(OUTPUT_DIR, "received_watermarked.wav")
         raw_bytes = up_file.read()
@@ -968,6 +1035,8 @@ def blind_decode():
         repetitions = int(data.get("repetitions", received_session.get("repetitions", 1)))
         conf_thresh = float(data.get("confidence_threshold", 0.0))
         reference_payload = str(data.get("reference_payload", "")).strip()
+        compute_engine = str(data.get("compute_engine", "python")).strip().lower()
+        esp32_port = str(data.get("esp32_port", "")).strip()
 
         if not received_session["has_file"] or not received_session["wav_path"]:
             return jsonify({
@@ -995,14 +1064,43 @@ def blind_decode():
             )
         }), 400
 
+    if compute_engine not in ("python", "esp32"):
+        return jsonify({"error": f"Unsupported compute_engine: {compute_engine}"}), 400
+
     try:
         pairs = generate_pairs(key, total_extract_bits, frame_size, band_low, band_high)
     except KeySequenceError as exc:
         return jsonify({"error": str(exc)}), 400
 
-    raw_extract_rep = extract_payload(
-        frames, pairs, total_extract_bits, confidence_threshold=conf_thresh
-    )
+    hw_stats = None
+    if compute_engine == "esp32":
+        try:
+            port = _resolve_esp32_port(esp32_port)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+
+        try:
+            with ESP32Watermarker(port) as esp:
+                raw_extract_rep, extract_hw = esp.extract_payload(
+                    frames, pairs, total_extract_bits, confidence_threshold=conf_thresh
+                )
+        except (ESP32ProtocolError, OSError, ValueError) as exc:
+            return jsonify({"error": f"ESP32 hardware error ({port}): {exc}"}), 502
+
+        hw_stats = {
+            "engine": "esp32",
+            "port": extract_hw["port"],
+            "cpu_mhz": extract_hw["cpu_mhz"],
+            "mac": extract_hw["mac"],
+            "free_heap": extract_hw["free_heap"],
+            "mean_proc_ms": extract_hw["mean_proc_ms"],
+            "total_proc_ms": extract_hw["total_proc_ms"],
+        }
+    else:
+        raw_extract_rep = extract_payload(
+            frames, pairs, total_extract_bits, confidence_threshold=conf_thresh
+        )
+
     extract_rep = decode_repeated_report(raw_extract_rep, n_bits, repetitions)
     received_session["pairs"] = pairs
     received_session["extract_report"] = extract_rep
@@ -1051,6 +1149,8 @@ def blind_decode():
         "mean_confidence": round(mean_conf, 5),
         "eval_ber": eval_ber,
         "eval_nc": eval_nc,
+        "compute_engine": compute_engine,
+        "hw_stats": hw_stats,
         "bit_cards": bit_cards,
     })
 
@@ -1128,6 +1228,32 @@ def process_live_mic():
         "ai_mag": round(float(abs(coeffs[probe_pair[0]])), 5),
         "aj_mag": round(float(abs(coeffs[probe_pair[1]])), 5),
     })
+
+
+@app.route("/api/esp32/ports", methods=["GET"])
+def get_esp32_ports():
+    """List USB/serial ports available for ESP32 hardware coprocessing."""
+    ports = list_serial_ports()
+    default_port = ports[0]["device"] if ports else ""
+    return jsonify({"ports": ports, "default_port": default_port})
+
+
+@app.route("/api/esp32/ping", methods=["POST"])
+def ping_esp32():
+    """Ping the connected ESP32 hardware node and return chip capabilities."""
+    data = request.json or {}
+    requested_port = str(data.get("port", "")).strip()
+    try:
+        port = _resolve_esp32_port(requested_port)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    try:
+        with ESP32Watermarker(port) as esp:
+            info = esp.ping()
+        return jsonify(info)
+    except (ESP32ProtocolError, OSError, ValueError) as exc:
+        return jsonify({"error": f"Failed to reach ESP32 on {port}: {exc}"}), 502
 
 
 if __name__ == "__main__":

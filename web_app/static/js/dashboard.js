@@ -32,6 +32,7 @@ let recordSampleRate = 44100;
 document.addEventListener("DOMContentLoaded", () => {
   loadNetworkInfo();
   loadPresets();
+  refreshEsp32Ports();
   initDctChart();
   initDecoderDctChart();
   initSocketListener();
@@ -297,8 +298,9 @@ async function handleFileUpload(event) {
 
 async function runPipeline() {
   const btn = document.getElementById("btnProcess");
+  const engine = document.getElementById("selectEngine").value;
   btn.disabled = true;
-  btn.innerText = "Processing...";
+  btn.innerText = engine === "esp32" ? "Running on ESP32..." : "Processing...";
 
   const bandRaw = document.getElementById("selectBandHigh").value;
   const repsRaw = document.getElementById("selectRepetitions").value;
@@ -311,6 +313,8 @@ async function runPipeline() {
     repetitions: repsRaw === "auto" ? "auto" : parseInt(repsRaw, 10),
     distortion_limit: 100.0,
     frame_size: 2048,
+    compute_engine: engine,
+    esp32_port: document.getElementById("selectEspPortEnc").value,
   };
 
   try {
@@ -367,6 +371,7 @@ async function runPipeline() {
     document.getElementById("playerAttackedWrap").style.display = "none";
 
     bitCardsData = data.bit_cards;
+    renderHwTelemetry("encHwTelemetry", data.hw_stats, true);
     renderRegisterGrid("registerGrid", bitCardsData, inspectFrame, activeFrameIndex);
 
     let initFrame = 0;
@@ -681,6 +686,8 @@ async function handleDecoderUpload(event) {
   formData.append("repetitions", document.getElementById("decRepetitions").value);
   formData.append("n_bits", document.getElementById("decNBits").value);
   formData.append("reference_payload", document.getElementById("decRefPayload").value.trim());
+  formData.append("compute_engine", document.getElementById("decSelectEngine").value);
+  formData.append("esp32_port", document.getElementById("selectEspPortDec").value);
 
   await submitBlindDecodeRequest("/api/blind-decode", { method: "POST", body: formData });
 }
@@ -693,6 +700,8 @@ async function runBlindDecode() {
     repetitions: parseInt(document.getElementById("decRepetitions").value, 10),
     n_bits: parseInt(document.getElementById("decNBits").value, 10),
     reference_payload: document.getElementById("decRefPayload").value.trim(),
+    compute_engine: document.getElementById("decSelectEngine").value,
+    esp32_port: document.getElementById("selectEspPortDec").value,
   };
 
   await submitBlindDecodeRequest("/api/blind-decode", {
@@ -729,6 +738,7 @@ async function submitBlindDecodeRequest(url, options) {
     const player = document.getElementById("playerReceived");
     player.src = `/audio/received?t=${Date.now()}`;
 
+    renderHwTelemetry("decHwTelemetry", data.hw_stats, false);
     renderRegisterGrid("decRegisterGrid", data.bit_cards, inspectDecoderFrame, decActiveFrameIndex);
     const firstActive = data.bit_cards.length > 1 && data.bit_cards[0].confidence === 0 ? 1 : 0;
     inspectDecoderFrame(firstActive);
@@ -979,5 +989,118 @@ async function sendMicChunkToBackend(samples) {
     }
   } catch (err) {
     console.error("Live mic chunk error:", err);
+  }
+}
+
+/* =========================================================
+ * ESP32 USB Hardware Coprocessor Controls
+ * ========================================================= */
+
+function onEngineChange(scope) {
+  const isEnc = scope === "enc";
+  const selectEl = document.getElementById(isEnc ? "selectEngine" : "decSelectEngine");
+  const wrapEl = document.getElementById(isEnc ? "encEspPortWrap" : "decEspPortWrap");
+  const telemetryEl = document.getElementById(isEnc ? "encHwTelemetry" : "decHwTelemetry");
+
+  if (selectEl.value === "esp32") {
+    wrapEl.style.display = "flex";
+    refreshEsp32Ports();
+  } else {
+    wrapEl.style.display = "none";
+    telemetryEl.style.display = "none";
+  }
+}
+
+function syncEspPort(sourceScope) {
+  const srcId = sourceScope === "enc" ? "selectEspPortEnc" : "selectEspPortDec";
+  const dstId = sourceScope === "enc" ? "selectEspPortDec" : "selectEspPortEnc";
+  const val = document.getElementById(srcId).value;
+  const dstEl = document.getElementById(dstId);
+  if (dstEl && Array.from(dstEl.options).some((o) => o.value === val)) {
+    dstEl.value = val;
+  }
+}
+
+async function refreshEsp32Ports() {
+  try {
+    const res = await fetch("/api/esp32/ports");
+    const data = await res.json();
+    const ports = data.ports || [];
+
+    ["selectEspPortEnc", "selectEspPortDec"].forEach((selId) => {
+      const sel = document.getElementById(selId);
+      if (!sel) return;
+      const prev = sel.value;
+      sel.innerHTML = "";
+      if (ports.length === 0) {
+        const opt = document.createElement("option");
+        opt.value = "";
+        opt.text = "No USB COM port found";
+        sel.appendChild(opt);
+      } else {
+        ports.forEach((p) => {
+          const opt = document.createElement("option");
+          opt.value = p.device;
+          opt.text = `${p.device} — ${p.description}`;
+          sel.appendChild(opt);
+        });
+        if (prev && ports.some((p) => p.device === prev)) {
+          sel.value = prev;
+        } else if (data.default_port) {
+          sel.value = data.default_port;
+        }
+      }
+    });
+  } catch (err) {
+    console.error("Failed to list ESP32 serial ports:", err);
+  }
+}
+
+async function pingEsp32Node(scope) {
+  const isEnc = scope === "enc";
+  const portSel = document.getElementById(isEnc ? "selectEspPortEnc" : "selectEspPortDec");
+  const statusEl = document.getElementById(isEnc ? "encEspStatus" : "decEspStatus");
+  const btnEl = document.getElementById(isEnc ? "btnPingEspEnc" : "btnPingEspDec");
+
+  btnEl.disabled = true;
+  statusEl.className = "badge";
+  statusEl.innerText = "Pinging...";
+
+  try {
+    const res = await fetch("/api/esp32/ping", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ port: portSel.value }),
+    });
+    const data = await res.json();
+    if (data.error) {
+      statusEl.className = "badge warn";
+      statusEl.innerText = "Offline";
+      alert("ESP32 Ping Error: " + data.error);
+    } else {
+      statusEl.className = "badge ok";
+      statusEl.innerText = `${data.port} Ready (${data.cpu_mhz} MHz)`;
+    }
+  } catch (err) {
+    statusEl.className = "badge warn";
+    statusEl.innerText = "Error";
+  } finally {
+    btnEl.disabled = false;
+  }
+}
+
+function renderHwTelemetry(elementId, hwStats, isEncoder) {
+  const el = document.getElementById(elementId);
+  if (!el) return;
+  if (!hwStats) {
+    el.style.display = "none";
+    el.innerText = "";
+    return;
+  }
+  el.style.display = "inline-block";
+  if (isEncoder) {
+    el.innerText = `ESP32 @ ${hwStats.port} (${hwStats.cpu_mhz} MHz) · Embed ${hwStats.embed_ms_per_frame} ms/f · Extract ${hwStats.extract_ms_per_frame} ms/f · Total ${hwStats.total_proc_ms} ms`;
+  } else {
+    el.innerText = `ESP32 @ ${hwStats.port} (${hwStats.cpu_mhz} MHz) · Extract ${hwStats.mean_proc_ms} ms/f · Total ${hwStats.total_proc_ms} ms`;
   }
 }
