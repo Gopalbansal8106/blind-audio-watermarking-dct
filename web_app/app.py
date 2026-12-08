@@ -441,9 +441,9 @@ def _select_optimal_params(
     auto_band = str(raw_band_high).lower() == "auto"
     auto_reps = str(raw_repetitions).lower() == "auto"
 
-    band_candidates = [512, 256, 128] if auto_band else [int(raw_band_high)]
+    band_candidates = [128, 256, 512] if auto_band else [int(raw_band_high)]
     if auto_reps:
-        rep_candidates = [1, 3] if len(frames) >= 3 * n_bits else [1]
+        rep_candidates = [3, 1] if len(frames) >= 3 * n_bits else [1]
     else:
         rep_candidates = [int(raw_repetitions)]
 

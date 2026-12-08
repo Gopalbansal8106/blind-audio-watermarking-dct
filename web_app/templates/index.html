@@ -109,25 +109,12 @@
               <input type="text" id="inputKey" class="form-control" value="secret-demo-key-2026">
             </div>
 
-            <!-- Coefficient Band Preset -->
+            <!-- Automated Band & Redundancy Readout -->
             <div class="form-group">
-              <label for="selectBandHigh">Frequency Band</label>
-              <select id="selectBandHigh" class="form-control">
-                <option value="auto" selected>Auto (Best Fit)</option>
-                <option value="512">Wide / Music [8..512]</option>
-                <option value="256">Speech / Voice [8..256]</option>
-                <option value="128">Low-Mid Only [8..128]</option>
-              </select>
-            </div>
-
-            <!-- Repetition Coding -->
-            <div class="form-group">
-              <label for="selectRepetitions">Error Resilience</label>
-              <select id="selectRepetitions" class="form-control">
-                <option value="auto" selected>Auto (1x or 3x Vote)</option>
-                <option value="1">1x Single Pass (&ge;1.5s)</option>
-                <option value="3">3x Majority Vote (&ge;4.5s)</option>
-              </select>
+              <label>Band &amp; Redundancy (Auto)</label>
+              <div class="form-control" id="autoConfigPill" style="background: var(--bg-subtle); color: var(--text-main); font-weight: 600; display: flex; align-items: center;">
+                Auto: [8..128], 3x if &ge;4.5s
+              </div>
             </div>
 
             <!-- Embedding Margin Delta -->
@@ -148,44 +135,25 @@
             </div>
           </div>
 
-          <!-- DSP Compute Engine Strip (Python CPU vs ESP32 USB Hardware) -->
-          <div class="dsp-engine-strip">
-            <div class="dsp-engine-left">
-              <span class="dsp-engine-label">DSP Compute Engine</span>
-              <select id="selectEngine" class="form-control dsp-engine-select" onchange="onEngineChange('enc')">
-                <option value="python" selected>Python CPU (NumPy/SciPy)</option>
-                <option value="esp32">ESP32 Hardware (USB Serial)</option>
-                <option value="esp32_espnow">ESP32 + ESP-NOW Wireless (ESP &rarr; ESP)</option>
-              </select>
-              <div class="dsp-esp-controls" id="encEspPortWrap" style="display: none;">
-                <select id="selectEspPortEnc" class="form-control dsp-port-select" onchange="syncEspPort('enc')">
-                  <option value="">Auto-detect USB...</option>
-                </select>
-                <button type="button" class="btn-secondary" onclick="refreshEsp32Ports()">Refresh</button>
-                <button type="button" class="btn-secondary" id="btnPingEspEnc" onclick="pingEsp32Node('enc')">Test ESP32</button>
-                <span class="badge" id="encEspStatus">Standby</span>
-              </div>
-            </div>
-            <div class="hw-telemetry" id="encHwTelemetry" style="display: none;"></div>
-          </div>
-
         </div>
       </section>
 
-      <!-- 2-PC / ESP-NOW Transfer Bar -->
+      <!-- Unified Compute & Transfer Mode Card -->
       <section class="card wifi-transfer-card">
         <div class="wifi-bar">
           <div class="wifi-info">
             <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
-              <span class="wifi-title" id="transferBarTitle">Transfer Link (PC #1 &rarr; PC #2)</span>
-              <div class="role-segmented" style="padding: 2px;">
-                <button type="button" class="role-btn active" id="txModeWifiBtn" onclick="setTransferMode('wifi')" style="padding: 4px 10px;">Wi-Fi HTTP</button>
-                <button type="button" class="role-btn" id="txModeEspNowBtn" onclick="setTransferMode('espnow')" style="padding: 4px 10px;">ESP32 ESP-NOW (RF)</button>
+              <span class="wifi-title" id="transferBarTitle">Compute &amp; Transfer Mode</span>
+              <div class="role-segmented" style="padding: 3px;">
+                <button type="button" class="role-btn active" id="modeBtnPython" onclick="setSystemMode('python')" style="padding: 5px 12px;">Python CPU (Wi-Fi / Local)</button>
+                <button type="button" class="role-btn" id="modeBtnEspNow" onclick="setSystemMode('esp32_espnow')" style="padding: 5px 12px;">ESP32 + ESP-NOW Wireless</button>
               </div>
               <span class="badge" id="senderConnBadge">Not Paired</span>
             </div>
-            <span class="wifi-sub" id="transferBarSub">Connect to the Receiver PC first, then send <strong>only</strong> the watermarked WAV + framing size. Original audio, key, and payload stay private here.</span>
+            <span class="wifi-sub" id="transferBarSub">Runs DCT watermarking on PC CPU and transfers watermarked WAV to PC #2 over local Wi-Fi HTTP.</span>
           </div>
+
+          <!-- Python CPU (Wi-Fi HTTP) Controls -->
           <div class="wifi-controls" id="wifiTransferControls">
             <input type="text" id="inputPeerUrl" class="form-control" placeholder="http://192.168.x.x:5000" style="min-width: 210px;">
             <button class="btn-secondary" id="btnUseLoopback" onclick="fillLoopbackUrl()" title="Fill this PC's loopback URL for local testing">
@@ -202,8 +170,16 @@
               Send to Receiver PC
             </button>
           </div>
+
+          <!-- ESP32 + ESP-NOW Controls (Unified) -->
           <div class="wifi-controls" id="espNowTransferControls" style="display: none;">
-            <input type="text" id="inputEspPeerMac" class="form-control" placeholder="Receiver ESP32 MAC (e.g. b0:cb:d8:09:b2:d0)" style="min-width: 245px;">
+            <select id="selectEspPortEnc" class="form-control dsp-port-select" onchange="syncEspPort('enc')">
+              <option value="">Auto-detect USB...</option>
+            </select>
+            <button type="button" class="btn-secondary" onclick="refreshEsp32Ports()">Refresh</button>
+            <button type="button" class="btn-secondary" id="btnPingEspEnc" onclick="pingEsp32Node('enc')">Test ESP32</button>
+            <span class="badge" id="encEspStatus">Standby</span>
+            <input type="text" id="inputEspPeerMac" class="form-control" placeholder="Receiver MAC (e.g. b0:cb:d8:09:b2:d0)" style="min-width: 220px;">
             <button type="button" class="btn-secondary" id="btnScanEspPeers" onclick="discoverEsp32Peers()">
               Scan Peers
             </button>
@@ -215,6 +191,9 @@
               Send via ESP-NOW
             </button>
           </div>
+        </div>
+        <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 8px;">
+          <div class="hw-telemetry" id="encHwTelemetry" style="display: none;"></div>
         </div>
         <div id="peerTransferStatus" class="transfer-status" style="display: none;"></div>
       </section>
@@ -469,11 +448,11 @@
         <!-- Receiver DSP Compute Engine Strip -->
         <div class="dsp-engine-strip" style="margin-top: 14px;">
           <div class="dsp-engine-left">
-            <span class="dsp-engine-label">Decoder Compute Engine</span>
-            <select id="decSelectEngine" class="form-control dsp-engine-select" onchange="onEngineChange('dec')">
-              <option value="python" selected>Python CPU (NumPy/SciPy)</option>
-              <option value="esp32">ESP32 Hardware (USB Serial)</option>
-            </select>
+            <span class="dsp-engine-label">Receiver Mode</span>
+            <div class="role-segmented" style="padding: 3px;">
+              <button type="button" class="role-btn active" id="decModePythonBtn" onclick="setDecEngine('python')" style="padding: 5px 12px;">Python CPU</button>
+              <button type="button" class="role-btn" id="decModeEspBtn" onclick="setDecEngine('esp32')" style="padding: 5px 12px;">ESP32 Hardware + ESP-NOW</button>
+            </div>
             <div class="dsp-esp-controls" id="decEspPortWrap" style="display: none;">
               <select id="selectEspPortDec" class="form-control dsp-port-select" onchange="syncEspPort('dec')">
                 <option value="">Auto-detect USB...</option>

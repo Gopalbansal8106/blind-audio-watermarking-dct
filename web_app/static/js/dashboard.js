@@ -29,6 +29,9 @@ let isMicRecording = false;
 let recordedChunks = [];
 let recordSampleRate = 44100;
 
+let currentSystemMode = "python"; // 'python' | 'esp32_espnow'
+let currentDecEngine = "python"; // 'python' | 'esp32'
+
 document.addEventListener("DOMContentLoaded", () => {
   loadNetworkInfo();
   loadPresets();
@@ -45,6 +48,14 @@ document.addEventListener("DOMContentLoaded", () => {
   if (savedEspMac) {
     document.getElementById("inputEspPeerMac").value = savedEspMac;
   }
+  const savedMode = localStorage.getItem("wm_system_mode");
+  if (savedMode === "esp32_espnow" && savedEspMac) {
+    setSystemMode("esp32_espnow");
+  } else {
+    setSystemMode("python");
+  }
+  const savedDecMode = localStorage.getItem("wm_dec_engine");
+  setDecEngine(savedDecMode === "esp32" ? "esp32" : "python");
   refreshEspRxStatus();
 
   const urlParams = new URLSearchParams(window.location.search);
@@ -303,29 +314,27 @@ async function handleFileUpload(event) {
 
 async function runPipeline() {
   const btn = document.getElementById("btnProcess");
-  const engine = document.getElementById("selectEngine").value;
+  const engine = currentSystemMode;
   const peerMac = (document.getElementById("inputEspPeerMac")?.value || "").trim();
   if (engine === "esp32_espnow" && !peerMac) {
-    setTransferMode("espnow");
-    alert("Enter or scan the Receiver ESP32 Peer MAC first (click 'Listen ESP-NOW' on Receiver, then 'Scan Peers').");
+    const statusEl = document.getElementById("peerTransferStatus");
+    if (statusEl) {
+      statusEl.style.display = "block";
+      statusEl.className = "transfer-status err";
+      statusEl.innerText = "Click 'Listen ESP-NOW' on PC #2, then click 'Scan Peers' here before running ESP32 + ESP-NOW.";
+    }
     return;
   }
   btn.disabled = true;
-  btn.innerText = engine === "esp32_espnow"
-    ? "Embedding + RF Sending..."
-    : engine === "esp32"
-    ? "Running on ESP32..."
-    : "Processing...";
+  btn.innerText = engine === "esp32_espnow" ? "Embedding + RF Sending..." : "Processing...";
 
-  const bandRaw = document.getElementById("selectBandHigh").value;
-  const repsRaw = document.getElementById("selectRepetitions").value;
   const payload = {
     filename: document.getElementById("selectAudio").value,
     payload: document.getElementById("inputPayload").value,
     key: document.getElementById("inputKey").value,
     delta: parseFloat(document.getElementById("sliderDelta").value),
-    band_high: bandRaw === "auto" ? "auto" : parseInt(bandRaw, 10),
-    repetitions: repsRaw === "auto" ? "auto" : parseInt(repsRaw, 10),
+    band_high: "auto",
+    repetitions: "auto",
     distortion_limit: 100.0,
     frame_size: 2048,
     compute_engine: engine,
@@ -334,23 +343,12 @@ async function runPipeline() {
   };
 
   try {
-    let res = await fetch("/api/process", {
+    const res = await fetch("/api/process", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    let data = await res.json();
-
-    if (res.status === 400 && payload.repetitions > 1 && data.error && data.error.includes("Switch to 1x")) {
-      document.getElementById("selectRepetitions").value = "1";
-      payload.repetitions = 1;
-      res = await fetch("/api/process", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      data = await res.json();
-    }
+    const data = await res.json();
 
     if (data.error) {
       alert("Error: " + data.error);
@@ -377,8 +375,10 @@ async function runPipeline() {
     document.getElementById("valSnr").innerText = data.snr_db > 100 ? "> 99 dB" : `${data.snr_db.toFixed(2)} dB`;
     const totalEmbed = data.total_embed_bits || data.n_bits;
     document.getElementById("valCapacity").innerText = `${data.embedded_count} / ${totalEmbed}`;
-    const autoPrefix = (data.auto_band || data.auto_reps) ? "Auto chose " : "";
-    document.getElementById("subCapacity").innerText = `${autoPrefix}[8..${data.band_high || 256}], ${data.repetitions || 1}x · ${data.skipped_count} skipped`;
+    const chosenSummary = `[8..${data.band_high || 128}], ${data.repetitions || 1}x${data.repetitions > 1 ? " Vote" : ""}`;
+    document.getElementById("subCapacity").innerText = `Auto chose ${chosenSummary} · ${data.skipped_count} skipped`;
+    const pillEl = document.getElementById("autoConfigPill");
+    if (pillEl) pillEl.innerText = `Auto: ${chosenSummary}`;
 
     const pOrig = document.getElementById("playerOriginal");
     const pWm = document.getElementById("playerWatermarked");
@@ -702,7 +702,7 @@ async function handleDecoderUpload(event) {
   formData.append("repetitions", document.getElementById("decRepetitions").value);
   formData.append("n_bits", document.getElementById("decNBits").value);
   formData.append("reference_payload", document.getElementById("decRefPayload").value.trim());
-  formData.append("compute_engine", document.getElementById("decSelectEngine").value);
+  formData.append("compute_engine", currentDecEngine);
   formData.append("esp32_port", document.getElementById("selectEspPortDec").value);
 
   await submitBlindDecodeRequest("/api/blind-decode", { method: "POST", body: formData });
@@ -716,7 +716,7 @@ async function runBlindDecode() {
     repetitions: parseInt(document.getElementById("decRepetitions").value, 10),
     n_bits: parseInt(document.getElementById("decNBits").value, 10),
     reference_payload: document.getElementById("decRefPayload").value.trim(),
-    compute_engine: document.getElementById("decSelectEngine").value,
+    compute_engine: currentDecEngine,
     esp32_port: document.getElementById("selectEspPortDec").value,
   };
 
@@ -1014,33 +1014,45 @@ async function sendMicChunkToBackend(samples) {
 
 let espRxPollTimer = null;
 
-function setTransferMode(mode) {
-  const isEsp = mode === "espnow";
-  document.getElementById("txModeWifiBtn").classList.toggle("active", !isEsp);
-  document.getElementById("txModeEspNowBtn").classList.toggle("active", isEsp);
+function setSystemMode(mode) {
+  currentSystemMode = mode === "esp32_espnow" ? "esp32_espnow" : "python";
+  const isEsp = currentSystemMode === "esp32_espnow";
+  localStorage.setItem("wm_system_mode", currentSystemMode);
+
+  const btnPy = document.getElementById("modeBtnPython");
+  const btnEsp = document.getElementById("modeBtnEspNow");
+  if (btnPy) btnPy.classList.toggle("active", !isEsp);
+  if (btnEsp) btnEsp.classList.toggle("active", isEsp);
+
   document.getElementById("wifiTransferControls").style.display = isEsp ? "none" : "flex";
   document.getElementById("espNowTransferControls").style.display = isEsp ? "flex" : "none";
 
+  const telemetryEl = document.getElementById("encHwTelemetry");
   const sub = document.getElementById("transferBarSub");
   if (isEsp) {
-    sub.innerHTML = "Stream watermarked frames directly over <strong>ESP-NOW RF</strong> (ESP32 #1 &rarr; ESP32 #2) with zero PC-to-PC Wi-Fi.";
+    refreshEsp32Ports();
+    sub.innerHTML = "Embeds on <strong>ESP32 #1</strong> and streams audio frames over <strong>2.4 GHz ESP-NOW RF</strong> directly to <strong>ESP32 #2</strong> (no Wi-Fi HTTP).";
   } else {
-    sub.innerHTML = "Connect to the Receiver PC first, then send <strong>only</strong> the watermarked WAV + framing size. Original audio, key, and payload stay private here.";
+    if (telemetryEl) telemetryEl.style.display = "none";
+    sub.innerHTML = "Runs DCT watermarking on PC CPU and transfers watermarked WAV to PC #2 over local Wi-Fi HTTP.";
   }
 }
 
-function onEngineChange(scope) {
-  const isEnc = scope === "enc";
-  const selectEl = document.getElementById(isEnc ? "selectEngine" : "decSelectEngine");
-  const wrapEl = document.getElementById(isEnc ? "encEspPortWrap" : "decEspPortWrap");
-  const telemetryEl = document.getElementById(isEnc ? "encHwTelemetry" : "decHwTelemetry");
+function setDecEngine(mode) {
+  currentDecEngine = mode === "esp32" ? "esp32" : "python";
+  const isEsp = currentDecEngine === "esp32";
+  localStorage.setItem("wm_dec_engine", currentDecEngine);
 
-  if (selectEl.value === "esp32" || selectEl.value === "esp32_espnow") {
+  const btnPy = document.getElementById("decModePythonBtn");
+  const btnEsp = document.getElementById("decModeEspBtn");
+  if (btnPy) btnPy.classList.toggle("active", !isEsp);
+  if (btnEsp) btnEsp.classList.toggle("active", isEsp);
+
+  const wrapEl = document.getElementById("decEspPortWrap");
+  const telemetryEl = document.getElementById("decHwTelemetry");
+  if (isEsp) {
     wrapEl.style.display = "flex";
     refreshEsp32Ports();
-    if (isEnc && selectEl.value === "esp32_espnow") {
-      setTransferMode("espnow");
-    }
   } else {
     wrapEl.style.display = "none";
     telemetryEl.style.display = "none";

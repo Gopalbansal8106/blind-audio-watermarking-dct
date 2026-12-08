@@ -300,4 +300,31 @@ def test_auto_band_selects_low_mid_on_bandlimited_speech(isolated_client):
     assert data["extracted_payload"] == payload
 
 
+def test_auto_mode_prefers_3x_majority_vote_on_long_clip_for_noise_resilience(isolated_client):
+    """Clips >= 4.5s should automatically receive 3x coding and [8..128] so AWGN 30dB gets BER=0."""
+    client, in_dir, _ = isolated_client
+    rng = np.random.default_rng(707)
+    long_sig = (rng.standard_normal(44100 * 6) * 0.2).astype(np.float64)
+    save_wav(str(in_dir / "long_song.wav"), long_sig, 44100)
+
+    payload = "10110010011010011100101000110101"
+    res = client.post("/api/process", json={
+        "filename": "long_song.wav",
+        "payload": payload,
+        "key": "auto-robust-key",
+        "delta": 0.1,
+        "band_high": "auto",
+        "repetitions": "auto",
+    })
+    assert res.status_code == 200
+    data = res.get_json()
+    assert data["band_high"] == 128
+    assert data["repetitions"] == 3
+    assert data["ber"] == 0.0
+
+    atk = client.post("/api/attack", json={"type": "awgn", "snr_db": 30.0})
+    assert atk.status_code == 200
+    assert atk.get_json()["ber"] == 0.0
+
+
 
