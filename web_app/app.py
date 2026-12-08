@@ -475,11 +475,23 @@ def _select_optimal_params(
             cur_ber = ber(payload_bits, ext_rep.payload)
             cur_snr = snr_db(samples, pcm16_s)
 
-            if cur_ber == 0.0 and embed_rep.n_skipped == 0:
+            # Probe 30 dB AWGN resilience so Auto proactively picks noise-safe bands & 3x coding
+            awgn_s = awgn(pcm16_s, 30.0)
+            awgn_frames, _ = split_frames(awgn_s, frame_size)
+            awgn_raw = extract_payload(awgn_frames, pairs, total_embed, confidence_threshold=0.0)
+            awgn_rep = decode_repeated_report(awgn_raw, n_bits, reps)
+            awgn_ber = ber(payload_bits, awgn_rep.payload)
+
+            if cur_ber == 0.0 and awgn_ber == 0.0 and embed_rep.n_skipped == 0:
                 return bh, reps
 
-            # Lower BER, fewer skips, higher SNR wins as fallback
-            score = (cur_ber, embed_rep.n_skipped, -float(cur_snr if not np.isnan(cur_snr) else -999.0))
+            # Lowest clean BER, lowest noisy BER, lowest redundancy skips, highest SNR wins
+            score = (
+                cur_ber,
+                awgn_ber,
+                embed_rep.n_skipped,
+                -float(cur_snr if not np.isnan(cur_snr) else -999.0),
+            )
             if best_score is None or score < best_score:
                 best_score = score
                 best_choice = (bh, reps)
