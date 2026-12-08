@@ -36,7 +36,6 @@ const ATTACK_PRESETS = {
   "none": { type: "none", params: {} },
   "awgn_30": { type: "awgn", params: { snr_db: 30 } },
   "awgn_20": { type: "awgn", params: { snr_db: 20 } },
-  "awgn_15": { type: "awgn", params: { snr_db: 15 } },
   "gain_-3": { type: "gain", params: { gain_db: -3 } },
   "resample_22050": { type: "resample", params: { target_sr: 22050 } },
 };

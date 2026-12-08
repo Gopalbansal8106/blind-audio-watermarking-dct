@@ -133,7 +133,6 @@
                 <option value="none" selected>Clean Baseline (No Noise)</option>
                 <option value="awgn_30">AWGN Noise (30 dB)</option>
                 <option value="awgn_20">AWGN Noise (20 dB)</option>
-                <option value="awgn_15">AWGN Noise (15 dB)</option>
                 <option value="gain_-3">Gain Attenuation (-3 dB)</option>
                 <option value="resample_22050">Resample (22.05 kHz)</option>
               </select>
@@ -369,11 +368,6 @@
           <button class="attack-btn" id="attackBtn_awgn_20" onclick="setStickyAttack('awgn_20', true)">
             <span class="attack-name">AWGN Noise (20 dB)</span>
             <span class="attack-desc">Heavy noise (stress test bit flips)</span>
-          </button>
-
-          <button class="attack-btn" id="attackBtn_awgn_15" onclick="setStickyAttack('awgn_15', true)">
-            <span class="attack-name">AWGN Noise (15 dB)</span>
-            <span class="attack-desc">Extreme static (induces flips)</span>
           </button>
 
           <button class="attack-btn" id="attackBtn_gain_-3" onclick="setStickyAttack('gain_-3', true)">

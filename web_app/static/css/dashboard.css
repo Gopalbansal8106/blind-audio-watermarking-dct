@@ -564,7 +564,7 @@ audio {
 /* Attack Simulator */
 .attack-grid {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
   gap: 12px;
   margin-top: 14px;
 }

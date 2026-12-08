@@ -332,7 +332,7 @@ def test_auto_mode_prefers_3x_majority_vote_on_long_clip_for_noise_resilience(is
     sweep = client.post("/api/attack-matrix")
     assert sweep.status_code == 200
     sweep_data = sweep.get_json()
-    assert len(sweep_data["rows"]) == 7
+    assert len(sweep_data["rows"]) == 6
     assert sweep_data["rows"][0]["label"] == "Clean Baseline"
     assert sweep_data["rows"][0]["ber"] == 0.0
 

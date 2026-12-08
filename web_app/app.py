@@ -477,20 +477,26 @@ def _select_optimal_params(
             cur_ber = ber(payload_bits, ext_rep.payload)
             cur_snr = snr_db(samples, pcm16_s)
 
-            # Probe 30 dB AWGN resilience so Auto proactively picks noise-safe bands & 3x coding
-            awgn_s = awgn(pcm16_s, 30.0)
-            awgn_frames, _ = split_frames(awgn_s, frame_size)
-            awgn_raw = extract_payload(awgn_frames, pairs, total_embed, confidence_threshold=0.0)
-            awgn_rep = decode_repeated_report(awgn_raw, n_bits, reps)
-            awgn_ber = ber(payload_bits, awgn_rep.payload)
+            # Probe 20 dB (heavy) and 30 dB (mild) AWGN resilience so Auto prioritizes
+            # noise-safe low-mid bands over weak high-frequency bands.
+            awgn_bers = []
+            for probe_db in (20.0, 30.0):
+                probe_s = awgn(pcm16_s, probe_db)
+                probe_frames, _ = split_frames(probe_s, frame_size)
+                probe_raw = extract_payload(probe_frames, pairs, total_embed, confidence_threshold=0.0)
+                probe_rep = decode_repeated_report(probe_raw, n_bits, reps)
+                awgn_bers.append(round(float(ber(payload_bits, probe_rep.payload)), 6))
 
-            if cur_ber == 0.0 and awgn_ber == 0.0 and embed_rep.n_skipped == 0:
+            awgn_20_ber, awgn_30_ber = awgn_bers
+
+            if cur_ber == 0.0 and awgn_20_ber == 0.0 and awgn_30_ber == 0.0 and embed_rep.n_skipped == 0:
                 return bh, reps
 
-            # Lowest clean BER, lowest noisy BER, lowest redundancy skips, highest SNR wins
+            # Lowest clean BER, lowest 20 dB BER, lowest 30 dB BER, lowest skips, highest SNR wins
             score = (
-                cur_ber,
-                awgn_ber,
+                round(float(cur_ber), 6),
+                awgn_20_ber,
+                awgn_30_ber,
                 embed_rep.n_skipped,
                 -float(cur_snr if not np.isnan(cur_snr) else -999.0),
             )
@@ -1010,7 +1016,6 @@ def run_attack_matrix():
         ("AWGN Noise (30 dB)", awgn(wm, 30.0)),
         ("AWGN Noise (25 dB)", awgn(wm, 25.0)),
         ("AWGN Noise (20 dB)", awgn(wm, 20.0)),
-        ("AWGN Noise (15 dB)", awgn(wm, 15.0)),
         ("Gain (-3 dB)", gain_change(wm, -3.0)[0]),
         ("Resample (22.05 kHz)", resample_roundtrip(wm, 44100, 22050)),
     ]
