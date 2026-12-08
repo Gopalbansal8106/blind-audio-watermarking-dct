@@ -32,6 +32,46 @@ let recordSampleRate = 44100;
 let currentSystemMode = "python"; // 'python' | 'esp32_espnow'
 let currentDecEngine = "python"; // 'python' | 'esp32'
 
+const ATTACK_PRESETS = {
+  "none": { type: "none", params: {} },
+  "awgn_30": { type: "awgn", params: { snr_db: 30 } },
+  "awgn_20": { type: "awgn", params: { snr_db: 20 } },
+  "awgn_15": { type: "awgn", params: { snr_db: 15 } },
+  "gain_-3": { type: "gain", params: { gain_db: -3 } },
+  "resample_22050": { type: "resample", params: { target_sr: 22050 } },
+};
+let activeAttackKey = "none";
+
+function syncStickyAttackControls(key) {
+  activeAttackKey = ATTACK_PRESETS[key] ? key : "none";
+  localStorage.setItem("wm_sticky_attack", activeAttackKey);
+
+  const sel = document.getElementById("selectTopAttack");
+  if (sel) sel.value = activeAttackKey;
+
+  document.querySelectorAll(".attack-btn").forEach((b) => b.classList.remove("active"));
+  const btn = document.getElementById(`attackBtn_${activeAttackKey}`);
+  if (btn) btn.classList.add("active");
+
+  const useAtk = activeAttackKey !== "none";
+  const chkWifi = document.getElementById("chkSendAttacked");
+  const chkEsp = document.getElementById("chkSendAttackedEsp");
+  if (chkWifi) chkWifi.checked = useAtk;
+  if (chkEsp) chkEsp.checked = useAtk;
+}
+
+function onTopAttackChange(key) {
+  setStickyAttack(key, true);
+}
+
+async function setStickyAttack(key, applyNow = true) {
+  syncStickyAttackControls(key);
+  if (!applyNow) return;
+  const preset = ATTACK_PRESETS[activeAttackKey] || ATTACK_PRESETS["none"];
+  const btn = document.getElementById(`attackBtn_${activeAttackKey}`);
+  await applyAttack(preset.type, preset.params, btn);
+}
+
 document.addEventListener("DOMContentLoaded", () => {
   loadNetworkInfo();
   loadPresets();
@@ -39,6 +79,9 @@ document.addEventListener("DOMContentLoaded", () => {
   initDctChart();
   initDecoderDctChart();
   initSocketListener();
+
+  const savedAttack = localStorage.getItem("wm_sticky_attack") || "none";
+  syncStickyAttackControls(savedAttack);
 
   const savedPeer = localStorage.getItem("wm_peer_url");
   if (savedPeer) {
@@ -324,6 +367,7 @@ async function handleFileUpload(event) {
 async function runPipeline() {
   const btn = document.getElementById("btnProcess");
   const engine = currentSystemMode;
+  const hasStickyAttack = activeAttackKey !== "none";
   const peerMac = (document.getElementById("inputEspPeerMac")?.value || "").trim();
   if (engine === "esp32_espnow" && !peerMac) {
     const statusEl = document.getElementById("peerTransferStatus");
@@ -335,6 +379,8 @@ async function runPipeline() {
     return;
   }
   btn.disabled = true;
+  // When sticky attack is active in ESP32 mode, embed cleanly on ESP32 first, apply attack, then RF-send attacked WAV
+  const processEngine = (engine === "esp32_espnow" && hasStickyAttack) ? "esp32" : engine;
   btn.innerText = engine === "esp32_espnow" ? "Embedding + RF Sending..." : "Processing...";
 
   const payload = {
@@ -346,7 +392,7 @@ async function runPipeline() {
     repetitions: "auto",
     distortion_limit: 100.0,
     frame_size: 2048,
-    compute_engine: engine,
+    compute_engine: processEngine,
     esp32_port: document.getElementById("selectEspPortEnc").value,
     peer_mac: peerMac,
   };
@@ -407,6 +453,16 @@ async function runPipeline() {
       initFrame = 1;
     }
     inspectFrame(initFrame);
+
+    // Sticky Channel Noise: keep selected attack applied automatically until user switches to Baseline
+    if (hasStickyAttack) {
+      const preset = ATTACK_PRESETS[activeAttackKey];
+      const atkBtn = document.getElementById(`attackBtn_${activeAttackKey}`);
+      await applyAttack(preset.type, preset.params, atkBtn);
+      if (engine === "esp32_espnow") {
+        await sendViaEspNow();
+      }
+    }
   } catch (err) {
     console.error("Pipeline run failed:", err);
   } finally {
@@ -595,15 +651,30 @@ async function applyAttack(type, params, btnEl) {
     document.getElementById("valBer").innerText = data.ber.toFixed(4);
     const wrongBits = Math.round(data.ber * data.bits.length);
     document.getElementById("subBer").innerText = `${wrongBits} / ${data.bits.length} incorrect bits recovered`;
+    const tagBer = document.getElementById("tagBer");
+    if (tagBer) {
+      if (data.ber === 0) {
+        tagBer.innerText = "Perfect";
+        tagBer.className = "metric-tag good";
+        tagBer.style = "";
+      } else {
+        tagBer.innerText = `${(data.ber * 100).toFixed(1)}% Error`;
+        tagBer.className = "metric-tag";
+        tagBer.style.backgroundColor = "#fee2e2";
+        tagBer.style.color = "#dc2626";
+      }
+    }
     document.getElementById("valNc").innerText = (data.nc >= 0 ? "+" : "") + data.nc.toFixed(4);
     document.getElementById("valSnr").innerText = data.snr_db > 100 ? "> 99 dB" : `${data.snr_db.toFixed(2)} dB`;
     document.getElementById("activeAttackBadge").innerText = data.attack_description;
 
+    const pAtkWrap = document.getElementById("playerAttackedWrap");
+    const pAtk = document.getElementById("playerAttacked");
     if (type !== "none") {
-      const pAtkWrap = document.getElementById("playerAttackedWrap");
-      const pAtk = document.getElementById("playerAttacked");
       pAtkWrap.style.display = "flex";
       pAtk.src = `/audio/attacked?t=${Date.now()}`;
+    } else {
+      pAtkWrap.style.display = "none";
     }
 
     data.bits.forEach((b, idx) => {

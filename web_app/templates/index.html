@@ -126,6 +126,19 @@
               </div>
             </div>
 
+            <!-- Sticky Channel Attack / Noise Selector -->
+            <div class="form-group">
+              <label for="selectTopAttack">Channel Noise (Sticky)</label>
+              <select id="selectTopAttack" class="form-control" onchange="onTopAttackChange(this.value)">
+                <option value="none" selected>Clean Baseline (No Noise)</option>
+                <option value="awgn_30">AWGN Noise (30 dB)</option>
+                <option value="awgn_20">AWGN Noise (20 dB)</option>
+                <option value="awgn_15">AWGN Noise (15 dB)</option>
+                <option value="gain_-3">Gain Attenuation (-3 dB)</option>
+                <option value="resample_22050">Resample (22.05 kHz)</option>
+              </select>
+            </div>
+
             <!-- Process Action -->
             <div class="form-group" style="align-self: flex-end;">
               <button class="btn-primary" id="btnProcess" onclick="runPipeline()" style="white-space: nowrap; padding: 10px 24px;">
@@ -343,32 +356,32 @@
         </div>
 
         <div class="attack-grid">
-          <button class="attack-btn active" onclick="applyAttack('none', {}, this)">
+          <button class="attack-btn active" id="attackBtn_none" onclick="setStickyAttack('none', true)">
             <span class="attack-name">Clean Baseline</span>
             <span class="attack-desc">Unmodified 16-bit watermarked WAV</span>
           </button>
 
-          <button class="attack-btn" onclick="applyAttack('awgn', { snr_db: 30 }, this)">
+          <button class="attack-btn" id="attackBtn_awgn_30" onclick="setStickyAttack('awgn_30', true)">
             <span class="attack-name">AWGN Noise (30 dB)</span>
             <span class="attack-desc">Mild white Gaussian noise</span>
           </button>
 
-          <button class="attack-btn" onclick="applyAttack('awgn', { snr_db: 20 }, this)">
+          <button class="attack-btn" id="attackBtn_awgn_20" onclick="setStickyAttack('awgn_20', true)">
             <span class="attack-name">AWGN Noise (20 dB)</span>
             <span class="attack-desc">Heavy noise (stress test bit flips)</span>
           </button>
 
-          <button class="attack-btn" onclick="applyAttack('awgn', { snr_db: 15 }, this)">
+          <button class="attack-btn" id="attackBtn_awgn_15" onclick="setStickyAttack('awgn_15', true)">
             <span class="attack-name">AWGN Noise (15 dB)</span>
             <span class="attack-desc">Extreme static (induces flips)</span>
           </button>
 
-          <button class="attack-btn" onclick="applyAttack('gain', { gain_db: -3 }, this)">
+          <button class="attack-btn" id="attackBtn_gain_-3" onclick="setStickyAttack('gain_-3', true)">
             <span class="attack-name">Gain Attenuation (-3 dB)</span>
             <span class="attack-desc">Volume drop by ~30%</span>
           </button>
 
-          <button class="attack-btn" onclick="applyAttack('resample', { target_sr: 22050 }, this)">
+          <button class="attack-btn" id="attackBtn_resample_22050" onclick="setStickyAttack('resample_22050', true)">
             <span class="attack-name">Resample (22.05 kHz)</span>
             <span class="attack-desc">Downsample to 22.05 kHz and back</span>
           </button>
