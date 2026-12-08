@@ -499,6 +499,55 @@ def _select_optimal_params(
     return best_choice
 
 
+def _summarize_flip_metrics(
+    ref_bits: Optional[List[int]],
+    raw_extract_rep: Any,
+    extract_rep: Any,
+    repetitions: int,
+) -> Dict[str, Any]:
+    """Compute final bit flips, raw frame flips before majority voting, and healed errors."""
+    if ref_bits is None:
+        return {
+            "has_reference": False,
+            "raw_flips": None,
+            "raw_total": len(raw_extract_rep.bit_results),
+            "final_flips": None,
+            "healed_flips": None,
+            "flipped_bits": [],
+            "expected_payload": None,
+        }
+
+    n_bits = len(ref_bits)
+    flipped_bits = []
+    for i, br in enumerate(extract_rep.bit_results[:n_bits]):
+        if br.is_erasure or br.bit != ref_bits[i]:
+            flipped_bits.append({
+                "index": i,
+                "label": f"B{i:02d}",
+                "expected": int(ref_bits[i]),
+                "extracted": int(br.bit),
+                "is_erasure": bool(br.is_erasure),
+                "confidence": round(float(br.confidence), 5),
+            })
+
+    raw_flips = sum(
+        1
+        for idx, br in enumerate(raw_extract_rep.bit_results)
+        if br.is_erasure or br.bit != ref_bits[idx % n_bits]
+    )
+    final_flips = len(flipped_bits)
+    healed_flips = max(0, raw_flips - final_flips) if repetitions > 1 else 0
+    return {
+        "has_reference": True,
+        "raw_flips": raw_flips,
+        "raw_total": len(raw_extract_rep.bit_results),
+        "final_flips": final_flips,
+        "healed_flips": healed_flips,
+        "flipped_bits": flipped_bits,
+        "expected_payload": "".join(str(b) for b in ref_bits),
+    }
+
+
 @app.route("/api/process", methods=["POST"])
 def process_audio():
     """Run full watermarking pipeline (framing, DCT, embed, 16-bit WAV reload, blind extract)."""
@@ -767,6 +816,7 @@ def process_audio():
         "nc": round(float(current_nc), 4),
         "compute_engine": compute_engine,
         "hw_stats": hw_stats,
+        "flip_summary": _summarize_flip_metrics(payload_bits, raw_extract_rep, extract_rep, repetitions),
         "bit_cards": bit_cards,
     })
 
@@ -933,7 +983,63 @@ def apply_attack():
         "ber": round(float(new_ber), 4),
         "nc": round(float(new_nc), 4),
         "snr_db": round(float(new_snr), 2) if not np.isinf(new_snr) else 999.0,
+        "repetitions": repetitions,
+        "flip_summary": _summarize_flip_metrics(payload_bits, raw_extract_rep, extract_rep, repetitions),
         "bits": updated_bits,
+    })
+
+
+@app.route("/api/attack-matrix", methods=["POST"])
+def run_attack_matrix():
+    """Evaluate active watermarked audio across clean, multi-level AWGN, gain, and resample attacks."""
+    if active_session["watermarked_samples"] is None:
+        return jsonify({"error": "No active watermarked audio. Run Embed & Extract first."}), 400
+
+    wm = active_session["watermarked_samples"]
+    orig = active_session["original_samples"]
+    frame_size = int(active_session["frame_size"])
+    payload_bits = [int(b) for b in active_session["payload_str"]]
+    n_bits = len(payload_bits)
+    repetitions = int(active_session.get("repetitions", 1))
+    pairs = active_session["pairs"]
+
+    cases = [
+        ("Clean Baseline", wm),
+        ("AWGN Noise (30 dB)", awgn(wm, 30.0)),
+        ("AWGN Noise (25 dB)", awgn(wm, 25.0)),
+        ("AWGN Noise (20 dB)", awgn(wm, 20.0)),
+        ("AWGN Noise (15 dB)", awgn(wm, 15.0)),
+        ("Gain (-3 dB)", gain_change(wm, -3.0)[0]),
+        ("Resample (22.05 kHz)", resample_roundtrip(wm, 44100, 22050)),
+    ]
+
+    rows = []
+    for label, atk_raw in cases:
+        pcm16 = np.clip(np.round(atk_raw * 32767.0), -32768.0, 32767.0) / 32767.0
+        atk_frames, _ = split_frames(pcm16, frame_size)
+        raw_rep = extract_payload(atk_frames, pairs, n_bits * repetitions, confidence_threshold=0.0)
+        dec_rep = decode_repeated_report(raw_rep, n_bits, repetitions)
+        cur_ber = ber(payload_bits, dec_rep.payload)
+        cur_nc = normalized_correlation(payload_bits, dec_rep.payload)
+        cur_snr = snr_db(orig, pcm16)
+        flip = _summarize_flip_metrics(payload_bits, raw_rep, dec_rep, repetitions)
+        rows.append({
+            "label": label,
+            "snr_db": round(float(cur_snr), 2) if not np.isinf(cur_snr) else 999.0,
+            "ber": round(float(cur_ber), 4),
+            "nc": round(float(cur_nc), 4),
+            "raw_flips": flip["raw_flips"],
+            "raw_total": flip["raw_total"],
+            "healed_flips": flip["healed_flips"],
+            "final_flips": flip["final_flips"],
+            "flipped_labels": [fb["label"] for fb in flip["flipped_bits"]],
+        })
+
+    return jsonify({
+        "status": "success",
+        "band_high": active_session["band_high"],
+        "repetitions": repetitions,
+        "rows": rows,
     })
 
 
@@ -1391,8 +1497,10 @@ def blind_decode():
         "mean_confidence": round(mean_conf, 5),
         "eval_ber": eval_ber,
         "eval_nc": eval_nc,
+        "repetitions": repetitions,
         "compute_engine": compute_engine,
         "hw_stats": hw_stats,
+        "flip_summary": _summarize_flip_metrics(ref_bits, raw_extract_rep, extract_rep, repetitions),
         "bit_cards": bit_cards,
     })
 

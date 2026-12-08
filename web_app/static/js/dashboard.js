@@ -211,6 +211,15 @@ function onWatermarkedArrived(info) {
   document.getElementById("decRepetitions").value = String(info.repetitions || 1);
   document.getElementById("decNBits").value = String(info.n_bits || 32);
 
+  // In Single-PC Test Mode, auto-sync the reference ID so flipped bits stay highlighted on PC #2
+  if (currentRole === "test") {
+    const encPayload = (document.getElementById("inputPayload")?.value || "").trim();
+    const refEl = document.getElementById("decRefPayload");
+    if (refEl && encPayload.length === (info.n_bits || 32)) {
+      refEl.value = encPayload;
+    }
+  }
+
   // Auto-run blind extraction if a key is entered
   if (document.getElementById("decKey").value.trim()) {
     runBlindDecode();
@@ -389,6 +398,9 @@ async function runPipeline() {
     bitCardsData = data.bit_cards;
     renderHwTelemetry("encHwTelemetry", data.hw_stats, true);
     renderRegisterGrid("registerGrid", bitCardsData, inspectFrame, activeFrameIndex);
+    renderFlipTracker("encFlipTracker", data.flip_summary, data.extracted_payload, true);
+    const matrixWrap = document.getElementById("attackMatrixWrap");
+    if (matrixWrap) matrixWrap.style.display = "none";
 
     let initFrame = 0;
     if (bitCardsData.length > 1 && bitCardsData[0].confidence === 0 && bitCardsData[1].confidence > 0) {
@@ -601,8 +613,62 @@ async function applyAttack(type, params, btnEl) {
         chip.querySelector(".bit-chip-val").innerText = b.extracted_bit;
       }
     });
+    renderFlipTracker("encFlipTracker", data.flip_summary, data.extracted_payload, true);
   } catch (err) {
     console.error("Attack simulation failed:", err);
+  }
+}
+
+async function runAttackMatrix() {
+  const btn = document.getElementById("btnAttackMatrix");
+  const wrap = document.getElementById("attackMatrixWrap");
+  if (!btn || !wrap) return;
+  btn.disabled = true;
+  btn.innerText = "Running Sweep...";
+
+  try {
+    const res = await fetch("/api/attack-matrix", { method: "POST" });
+    const data = await res.json();
+    if (data.error) {
+      alert("Sweep Error: " + data.error);
+      return;
+    }
+
+    const rowsHtml = data.rows.map((r) => {
+      const flipText = r.flipped_labels.length > 0 ? r.flipped_labels.join(", ") : "None";
+      const berBadge = r.ber === 0
+        ? `<span class="badge ok">0.0000</span>`
+        : `<span class="badge warn">${r.ber.toFixed(4)}</span>`;
+      const healCol = data.repetitions > 1
+        ? `${r.raw_flips} / ${r.raw_total} (${r.healed_flips} healed)`
+        : `${r.raw_flips} / ${r.raw_total}`;
+      return `<tr>
+        <td><strong>${r.label}</strong></td>
+        <td style="font-family: var(--font-mono);">${r.snr_db.toFixed(2)} dB</td>
+        <td style="font-family: var(--font-mono);">${healCol}</td>
+        <td>${berBadge}</td>
+        <td style="font-family: var(--font-mono); color: ${r.final_flips > 0 ? "var(--danger)" : "#065f46"};">${flipText}</td>
+      </tr>`;
+    }).join("");
+
+    wrap.style.display = "block";
+    wrap.innerHTML = `<table class="attack-matrix-table">
+      <thead>
+        <tr>
+          <th>Condition ([8..${data.band_high}], ${data.repetitions}x)</th>
+          <th>Audio SNR</th>
+          <th>Raw Frame Flips</th>
+          <th>Final BER</th>
+          <th>Flipped Bits</th>
+        </tr>
+      </thead>
+      <tbody>${rowsHtml}</tbody>
+    </table>`;
+  } catch (err) {
+    console.error("Attack matrix failed:", err);
+  } finally {
+    btn.disabled = false;
+    btn.innerText = "Run Noise & Attack Sweep";
   }
 }
 
@@ -709,13 +775,22 @@ async function handleDecoderUpload(event) {
 }
 
 async function runBlindDecode() {
+  let refVal = document.getElementById("decRefPayload").value.trim();
+  const nBits = parseInt(document.getElementById("decNBits").value, 10);
+  if (!refVal && currentRole === "test") {
+    const encPayload = (document.getElementById("inputPayload")?.value || "").trim();
+    if (encPayload.length === nBits) {
+      refVal = encPayload;
+      document.getElementById("decRefPayload").value = encPayload;
+    }
+  }
   const payload = {
     key: document.getElementById("decKey").value,
     frame_size: parseInt(document.getElementById("decFrameSize").value, 10),
     band_high: parseInt(document.getElementById("decBandHigh").value, 10),
     repetitions: parseInt(document.getElementById("decRepetitions").value, 10),
-    n_bits: parseInt(document.getElementById("decNBits").value, 10),
-    reference_payload: document.getElementById("decRefPayload").value.trim(),
+    n_bits: nBits,
+    reference_payload: refVal,
     compute_engine: currentDecEngine,
     esp32_port: document.getElementById("selectEspPortDec").value,
   };
@@ -756,6 +831,7 @@ async function submitBlindDecodeRequest(url, options) {
 
     renderHwTelemetry("decHwTelemetry", data.hw_stats, false);
     renderRegisterGrid("decRegisterGrid", data.bit_cards, inspectDecoderFrame, decActiveFrameIndex);
+    renderFlipTracker("decFlipTracker", data.flip_summary, data.extracted_payload, false);
     const firstActive = data.bit_cards.length > 1 && data.bit_cards[0].confidence === 0 ? 1 : 0;
     inspectDecoderFrame(firstActive);
   } catch (err) {
@@ -1319,4 +1395,56 @@ function renderHwTelemetry(elementId, hwStats, isEncoder) {
   } else {
     el.innerText = `ESP32 @ ${hwStats.port} (${hwStats.cpu_mhz} MHz) · Extract ${hwStats.mean_proc_ms} ms/f · Total ${hwStats.total_proc_ms} ms`;
   }
+}
+
+function renderFlipTracker(elementId, flipSummary, extractedPayload, isEncoder) {
+  const panel = document.getElementById(elementId);
+  if (!panel) return;
+
+  if (!flipSummary || !flipSummary.has_reference) {
+    panel.style.display = "flex";
+    panel.className = "flip-tracker-panel";
+    panel.innerHTML = `<div class="flip-summary-row">
+      <span>Pure Blind Extraction (no Reference ID entered — enter <em>Optional Ref ID</em> to highlight bit flips).</span>
+    </div>`;
+    return;
+  }
+
+  panel.style.display = "flex";
+  const flips = flipSummary.flipped_bits || [];
+  const isClean = flipSummary.final_flips === 0;
+  panel.className = `flip-tracker-panel ${isClean ? "clean" : "has-flips"}`;
+
+  const healNote = flipSummary.healed_flips > 0
+    ? ` · 3x Vote healed ${flipSummary.healed_flips} / ${flipSummary.raw_flips} raw frame errors`
+    : flipSummary.raw_total > flipSummary.expected_payload.length
+    ? ` · Raw frame errors: ${flipSummary.raw_flips} / ${flipSummary.raw_total}`
+    : "";
+
+  const headerText = isClean
+    ? `0 / ${flipSummary.expected_payload.length} Flipped Bits · Exact match recovered${healNote}`
+    : `${flipSummary.final_flips} / ${flipSummary.expected_payload.length} Bit(s) Flipped under Noise/Attack${healNote}`;
+
+  const chipsHtml = flips.length > 0
+    ? `<div class="flip-chips-row">${flips.map((fb) => {
+        const clickAttr = isEncoder ? `onclick="inspectFrame(${fb.index})"` : `onclick="inspectDecoderFrame(${fb.index})"`;
+        return `<button type="button" class="flip-tag-btn" ${clickAttr} title="Click to inspect Frame ${fb.index}">${fb.label}: ${fb.expected}&rarr;${fb.extracted}</button>`;
+      }).join("")}</div>`
+    : "";
+
+  const exp = flipSummary.expected_payload || "";
+  const ext = extractedPayload || "";
+  const expHtml = exp.split("").map((ch, idx) => `<span class="bit-diff-char ${ext[idx] !== ch ? "bad" : ""}">${ch}</span>`).join("");
+  const extHtml = ext.split("").map((ch, idx) => `<span class="bit-diff-char ${exp[idx] !== ch ? "bad" : ""}">${ch}</span>`).join("");
+
+  panel.innerHTML = `
+    <div class="flip-summary-row">
+      <span style="color: ${isClean ? "#065f46" : "var(--danger)"};">${headerText}</span>
+    </div>
+    ${chipsHtml}
+    <div class="bit-diff-strip">
+      <div><strong>Target:   </strong> ${expHtml}</div>
+      <div><strong>Recovered:</strong> ${extHtml}</div>
+    </div>
+  `;
 }

@@ -324,7 +324,17 @@ def test_auto_mode_prefers_3x_majority_vote_on_long_clip_for_noise_resilience(is
 
     atk = client.post("/api/attack", json={"type": "awgn", "snr_db": 30.0})
     assert atk.status_code == 200
-    assert atk.get_json()["ber"] == 0.0
+    atk_data = atk.get_json()
+    assert atk_data["ber"] == 0.0
+    assert atk_data["flip_summary"]["has_reference"] is True
+    assert atk_data["flip_summary"]["final_flips"] == 0
+
+    sweep = client.post("/api/attack-matrix")
+    assert sweep.status_code == 200
+    sweep_data = sweep.get_json()
+    assert len(sweep_data["rows"]) == 7
+    assert sweep_data["rows"][0]["label"] == "Clean Baseline"
+    assert sweep_data["rows"][0]["ber"] == 0.0
 
 
 

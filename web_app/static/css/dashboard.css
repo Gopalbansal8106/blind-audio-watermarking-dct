@@ -958,3 +958,114 @@ audio {
   border-radius: 6px;
   padding: 5px 10px;
 }
+
+/* Bit-Flip Tracker & Attack Matrix Table */
+.flip-tracker-panel {
+  margin-top: 14px;
+  padding: 12px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background-color: var(--bg-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.flip-tracker-panel.clean {
+  background-color: var(--success-bg);
+  border-color: var(--success-border);
+}
+
+.flip-tracker-panel.has-flips {
+  background-color: var(--danger-bg);
+  border-color: var(--danger-border);
+}
+
+.flip-summary-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.flip-chips-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.flip-tag-btn {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--danger);
+  background: #ffffff;
+  border: 1px solid var(--danger-border);
+  border-radius: 5px;
+  padding: 3px 8px;
+  cursor: pointer;
+}
+
+.flip-tag-btn:hover {
+  background: #fee2e2;
+}
+
+.bit-diff-strip {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.65;
+  overflow-x: auto;
+  background: #ffffff;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 10px;
+}
+
+.bit-diff-char {
+  display: inline-block;
+  width: 14px;
+  text-align: center;
+  border-radius: 3px;
+}
+
+.bit-diff-char.bad {
+  background-color: #fee2e2;
+  color: #b91c1c;
+  font-weight: 800;
+}
+
+.attack-matrix-wrap {
+  margin-top: 16px;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.attack-matrix-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  background: #ffffff;
+}
+
+.attack-matrix-table th,
+.attack-matrix-table td {
+  padding: 8px 12px;
+  text-align: left;
+  border-bottom: 1px solid var(--border);
+}
+
+.attack-matrix-table th {
+  background-color: var(--bg-subtle);
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.attack-matrix-table tr:last-child td {
+  border-bottom: none;
+}

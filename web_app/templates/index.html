@@ -267,6 +267,7 @@
         </div>
 
         <div class="register-grid" id="registerGrid"></div>
+        <div class="flip-tracker-panel" id="encFlipTracker" style="display: none;"></div>
       </section>
 
       <!-- Educational Core: DCT & Pair Inspector -->
@@ -333,9 +334,12 @@
               <svg width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path></svg>
               Robustness &amp; Attack Sandbox
             </h3>
-            <p class="card-subtitle">Apply intentional audio distortions to test blind recovery resilience</p>
+            <p class="card-subtitle">Apply intentional audio distortions to test blind recovery resilience and track flipped bits</p>
           </div>
-          <span class="badge" id="activeAttackBadge">No Attack Active</span>
+          <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+            <button type="button" class="btn-secondary" id="btnAttackMatrix" onclick="runAttackMatrix()">Run Noise &amp; Attack Sweep</button>
+            <span class="badge" id="activeAttackBadge">No Attack Active</span>
+          </div>
         </div>
 
         <div class="attack-grid">
@@ -346,7 +350,17 @@
 
           <button class="attack-btn" onclick="applyAttack('awgn', { snr_db: 30 }, this)">
             <span class="attack-name">AWGN Noise (30 dB)</span>
-            <span class="attack-desc">Additive White Gaussian Noise</span>
+            <span class="attack-desc">Mild white Gaussian noise</span>
+          </button>
+
+          <button class="attack-btn" onclick="applyAttack('awgn', { snr_db: 20 }, this)">
+            <span class="attack-name">AWGN Noise (20 dB)</span>
+            <span class="attack-desc">Heavy noise (stress test bit flips)</span>
+          </button>
+
+          <button class="attack-btn" onclick="applyAttack('awgn', { snr_db: 15 }, this)">
+            <span class="attack-name">AWGN Noise (15 dB)</span>
+            <span class="attack-desc">Extreme static (induces flips)</span>
           </button>
 
           <button class="attack-btn" onclick="applyAttack('gain', { gain_db: -3 }, this)">
@@ -359,6 +373,8 @@
             <span class="attack-desc">Downsample to 22.05 kHz and back</span>
           </button>
         </div>
+
+        <div id="attackMatrixWrap" class="attack-matrix-wrap" style="display: none;"></div>
       </section>
 
     </div>
@@ -507,6 +523,7 @@
         </div>
 
         <div class="register-grid" id="decRegisterGrid"></div>
+        <div class="flip-tracker-panel" id="decFlipTracker" style="display: none;"></div>
       </section>
 
       <!-- Blind DCT Inspector for Received Audio -->
