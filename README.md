@@ -118,6 +118,7 @@ When both PC #1 and PC #2 (or two USB ports on a single test PC) have flashed ES
 1. On **PC #2 · Blind Decoder**, select the receiver COM port and click **Listen ESP-NOW**.
 2. On **PC #1 · Encoder Workbench**, set **DSP Compute Engine** to **ESP32 + ESP-NOW Wireless (ESP → ESP)** (or switch the Transfer Bar to **ESP32 ESP-NOW (RF)**), click **Scan Peers** to auto-detect the receiver's MAC, and run **Embed & Extract** (or **Send via ESP-NOW**).
 3. Frames embed on **ESP32 #1**, travel directly over 2.4 GHz **ESP-NOW** with 64-bit chunk bitmap ARQ & zero packet loss (no laptop-to-laptop Wi-Fi required), reconstruct on **ESP32 #2**, and blindly extract on **ESP32 #2**.
+4. **LED Indicators (`GPIO 2` / `D2` → `220–330 Ω` resistor → `GND`, synced with onboard blue LED)**: The Sender ESP32 LED stays **solid ON** while transmitting and turns **OFF** when finished; the Receiver ESP32 LED turns **solid ON** once the full transmission finishes arriving.
 
 ---
 

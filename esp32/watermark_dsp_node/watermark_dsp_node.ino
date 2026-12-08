@@ -115,6 +115,17 @@ struct DiscoveredPeer {
 };
 static DiscoveredPeer peer_cache[MAX_PEERS];
 
+// Indicator LED state (GPIO 2 / onboard LED):
+// - Sender TX LED stays ON across frames 0..total_frames-1 while transmitting, then turns OFF
+// - Receiver RX LED turns ON once the complete transmission arrives and stays ON until reset/next RX
+static volatile bool tx_session_led = false;
+static uint32_t tx_session_led_ms = 0;
+static volatile bool rx_complete_led = false;
+
+static inline void update_led_output() {
+  digitalWrite(LED_PIN, (tx_session_led || rx_complete_led) ? HIGH : LOW);
+}
+
 // ---------------------------------------------------------------------------
 // CRC-16-CCITT (poly 0x1021, init 0xFFFF)
 // ---------------------------------------------------------------------------
@@ -536,6 +547,9 @@ static void on_espnow_recv(const esp_now_recv_info_t *info, const uint8_t *data,
           pending_ack_req = true;
         } else {
           if (!rx_asm_active || rx_asm_session != sid || rx_asm_frame != fidx) {
+            if (fidx == 0 && (!rx_has_last_done || rx_last_done_session != sid)) {
+              rx_complete_led = false;
+            }
             rx_asm_active = true;
             rx_asm_session = sid;
             rx_asm_frame = fidx;
@@ -566,6 +580,9 @@ static void on_espnow_recv(const esp_now_recv_info_t *info, const uint8_t *data,
               rx_has_last_done = true;
               rx_last_done_session = sid;
               rx_last_done_frame = fidx;
+              if (tot_frames > 0 && (fidx + 1) >= tot_frames) {
+                rx_complete_led = true;
+              }
               memcpy(pending_ack_mac, src_mac, 6);
               pending_ack_session = sid;
               pending_ack_frame = fidx;
@@ -686,6 +703,10 @@ static void service_espnow_background() {
     last_beacon_ms = now;
     send_beacon_now();
   }
+  if (tx_session_led && (now - tx_session_led_ms >= 3000)) {
+    tx_session_led = false;
+  }
+  update_led_output();
 }
 
 static void init_espnow() {
@@ -794,7 +815,7 @@ static void handle_embed(const uint8_t *pl, uint16_t len) {
   uint32_t proc_us = 0;
   uint8_t status = run_embed_on_pcm_buf(
       idx_i, idx_j, bit, delta, max_dist, n, &distortion, &clip_count, &proc_us);
-  digitalWrite(LED_PIN, LOW);
+  update_led_output();
 
   tx_payload[0] = status;
   write_u32(&tx_payload[1], proc_us);
@@ -849,9 +870,13 @@ static void handle_rx_mode(const uint8_t *pl, uint16_t len) {
     rx_q_count = 0;
     rx_has_last_done = false;
     pending_ack_req = false;
+    rx_complete_led = false;
+    tx_session_led = false;
   }
   qcount = rx_q_count;
   portEXIT_CRITICAL(&espnow_mux);
+
+  update_led_output();
 
   if (enable) {
     send_beacon_now();
@@ -898,7 +923,6 @@ static void handle_fetch_rx_frame() {
     return;
   }
 
-  digitalWrite(LED_PIN, HIGH);
   tx_payload[0] = 1;
   write_u16(&tx_payload[1], sid);
   write_u16(&tx_payload[3], fidx);
@@ -907,7 +931,7 @@ static void handle_fetch_rx_frame() {
   write_u16(&tx_payload[8], n);
   tx_payload[10] = meta_byte;
   send_packet('f', tx_payload, (uint16_t)(11 + 2 * n));
-  digitalWrite(LED_PIN, LOW);
+  update_led_output();
 }
 
 static void handle_wireless_send(const uint8_t *pl, uint16_t len) {
@@ -941,7 +965,10 @@ static void handle_wireless_send(const uint8_t *pl, uint16_t len) {
     return;
   }
 
-  digitalWrite(LED_PIN, HIGH);
+  tx_session_led = true;
+  tx_session_led_ms = millis();
+  rx_complete_led = false;
+  update_led_output();
   memcpy(pcm_buf, &pl[28], 2 * n);
 
   float distortion = 0.0f;
@@ -1044,7 +1071,10 @@ static void handle_wireless_send(const uint8_t *pl, uint16_t len) {
   }
 
   uint32_t rf_us = (uint32_t)(esp_timer_get_time() - rf_t0);
-  digitalWrite(LED_PIN, LOW);
+  if (!rf_done || (fidx + 1) >= tot_frames) {
+    tx_session_led = false;
+  }
+  update_led_output();
 
   tx_payload[0] = rf_done ? 0 : 3;  // 0=OK, 3=wireless ACK timeout
   write_u32(&tx_payload[1], dsp_us);
@@ -1094,7 +1124,7 @@ static void handle_extract(const uint8_t *pl, uint16_t len) {
   uint8_t bit = (a > b) ? 1 : 0;
   float conf = fabsf(a - b);
   uint32_t proc_us = (uint32_t)(esp_timer_get_time() - t0);
-  digitalWrite(LED_PIN, LOW);
+  update_led_output();
 
   tx_payload[0] = bit;
   write_f32(&tx_payload[1], conf);
