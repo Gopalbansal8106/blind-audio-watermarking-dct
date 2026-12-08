@@ -245,6 +245,8 @@ INPUT_DIR = os.path.join(ROOT_DIR, "data", "input")
 OUTPUT_DIR = os.path.join(ROOT_DIR, "data", "output")
 os.makedirs(INPUT_DIR, exist_ok=True)
 os.makedirs(OUTPUT_DIR, exist_ok=True)
+# Ensure peer LAN / loopback transfers bypass system HTTP proxies
+os.environ["NO_PROXY"] = "*"
 
 # In-memory session state for active encoder workbench
 active_session: Dict[str, Any] = {
