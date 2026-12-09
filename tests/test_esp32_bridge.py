@@ -45,7 +45,9 @@ class _FakeSerialPort:
         self._tx = bytearray()
         self._rx_enabled = False
         self._rx_queue = []
+        self._rx_ref_box = []
         self._shared_bus = None
+        self._shared_ref_box = None
 
     def open(self) -> None:
         self.is_open = True
@@ -146,6 +148,19 @@ class _FakeSerialPort:
                     sid, fidx, tot, rssi, n, meta_b, pcm_bytes = item
                     hdr = struct.pack("<BHHHbHB", 1, sid, fidx, tot, rssi, n, meta_b)
                     self._enqueue_packet("f", hdr + pcm_bytes)
+            elif cmd == "G":
+                if not self._rx_ref_box:
+                    self._enqueue_packet("g", b"\x00")
+                else:
+                    sid, orig_n, enc_n, ref_bytes = self._rx_ref_box.pop(0)
+                    hdr = struct.pack("<BHHH", 1, sid, orig_n, enc_n)
+                    self._enqueue_packet("g", hdr + ref_bytes)
+            elif cmd == "B":
+                sid, orig_n, enc_n = struct.unpack("<HHH", payload[6:12])
+                ref_bytes = payload[12:]
+                if self._shared_ref_box is not None:
+                    self._shared_ref_box.append((sid, orig_n, enc_n, ref_bytes))
+                self._enqueue_packet("b", struct.pack("<BIB", 0, 1200, 0))
             elif cmd == "W":
                 sid, fidx, tot, flags, i, j, bit, delta, max_dist, n = struct.unpack(
                     "<HHHBHHBffH", payload[6:28]
@@ -316,10 +331,13 @@ def test_espnow_bridge_and_flask_wireless_routes(tmp_path, monkeypatch):
     save_wav(str(in_dir / "sample.wav"), samples, 44100)
 
     shared_rf_bus = []
+    shared_ref_bus = []
     tx_fake = _FakeSerialPort()
     rx_fake = _FakeSerialPort()
     tx_fake._shared_bus = shared_rf_bus
     rx_fake._rx_queue = shared_rf_bus
+    tx_fake._shared_ref_box = shared_ref_bus
+    rx_fake._rx_ref_box = shared_ref_bus
 
     fake_ports = [
         {"device": "COM11", "description": "ESP32 TX", "hwid": "USB", "is_usb": True},
@@ -375,6 +393,10 @@ def test_espnow_bridge_and_flask_wireless_routes(tmp_path, monkeypatch):
         assert len(rx_frames) == pj["total_frames"]
         assert rx_band == 256
         assert rx_reps == 1
+        ref_pkt = rx_esp.fetch_rx_ref_bits()
+        assert ref_pkt is not None
+        assert ref_pkt["payload_str"] == payload_str
+        assert ref_pkt["encoded_str"] == payload_str
 
     res_send = client.post("/api/esp32/wireless-send", json={
         "port": "COM11",
@@ -382,4 +404,42 @@ def test_espnow_bridge_and_flask_wireless_routes(tmp_path, monkeypatch):
         "use_attacked": False,
     })
     assert res_send.status_code == 200
-    assert res_send.get_json()["status"] == "sent"
+    send_json = res_send.get_json()
+    assert send_json["status"] == "sent"
+    assert send_json["ref_bits_sent"] is True
+    assert send_json["ref_orig_n_bits"] == 32
+
+    # Separate verification endpoint check on blind decoded session
+    with ESP32Watermarker("COM14") as rx_esp:
+        ref_pkt2 = rx_esp.fetch_rx_ref_bits()
+        assert ref_pkt2 is not None
+        assert ref_pkt2["payload_str"] == payload_str
+
+    wm_path = out_dir / "dashboard_watermarked.wav"
+    with open(wm_path, "rb") as f:
+        wm_bytes = f.read()
+    dec_res = client.post(
+        "/api/blind-decode",
+        data={
+            "file": (io.BytesIO(wm_bytes), "wm.wav"),
+            "key": "espnow-key",
+            "frame_size": "2048",
+            "band_low": "8",
+            "band_high": "256",
+            "repetitions": "1",
+            "n_bits": "32",
+        },
+        content_type="multipart/form-data",
+    )
+    assert dec_res.status_code == 200
+    assert dec_res.get_json()["extracted_payload"] == payload_str
+
+    ver_res = client.post("/api/verify-received", json={
+        "reference_payload": ref_pkt2["payload_str"],
+        "reference_encoded_bits": ref_pkt2["encoded_str"],
+    })
+    assert ver_res.status_code == 200
+    ver_json = ver_res.get_json()
+    assert ver_json["verified_match"] is True
+    assert ver_json["eval_ber"] == 0.0
+    assert ver_json["encoded_matches"] == 32

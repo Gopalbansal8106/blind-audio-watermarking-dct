@@ -506,6 +506,18 @@
           <div class="decoded-bits" id="decExtractedString">--------------------------------</div>
         </div>
 
+        <div class="esp-ref-verify-bar" id="espRefVerifyBar" style="display: none;">
+          <div class="esp-ref-info">
+            <span class="badge ok" id="espRefBadge">ESP-NOW Encoded Bits Ready</span>
+            <span id="espRefDesc" style="font-size: 13px; color: var(--text-muted);">
+              Encoded bits were received separately over ESP-NOW RF (unused during blind decode).
+            </span>
+          </div>
+          <button type="button" class="btn-primary" id="btnVerifyEspRef" onclick="verifyAgainstEspRef()" style="padding: 8px 16px; white-space: nowrap;">
+            Verify vs. Sent Encoded Bits
+          </button>
+        </div>
+
         <div class="metrics-hud" style="margin-top: 16px; margin-bottom: 18px;">
           <div class="metric-tile">
             <div class="metric-header"><span class="metric-label">Mean Confidence</span></div>
@@ -531,6 +543,7 @@
 
         <div class="register-grid" id="decRegisterGrid"></div>
         <div class="flip-tracker-panel" id="decFlipTracker" style="display: none;"></div>
+        <div class="esp-ref-details" id="decVerifyDetails" style="display: none;"></div>
       </section>
 
       <!-- Blind DCT Inspector for Received Audio -->

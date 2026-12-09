@@ -74,6 +74,20 @@ def _decode_framing_meta(meta_byte: int) -> Tuple[Optional[int], Optional[int]]:
     return _CODE_TO_BAND_HIGH.get(b_code), (r_code if 1 <= r_code <= 7 else None)
 
 
+def _pack_bits_lsb(bits: List[int]) -> bytes:
+    """Pack a list of 0/1 bits into bytes (LSB-first within each byte)."""
+    buf = bytearray((len(bits) + 7) // 8)
+    for idx, bit in enumerate(bits):
+        if int(bit):
+            buf[idx >> 3] |= 1 << (idx & 7)
+    return bytes(buf)
+
+
+def _unpack_bits_lsb(raw: bytes, n_bits: int) -> List[int]:
+    """Unpack n_bits 0/1 bits from LSB-first packed bytes."""
+    return [(raw[idx >> 3] >> (idx & 7)) & 1 for idx in range(n_bits)]
+
+
 def list_serial_ports(include_bluetooth: bool = False) -> List[Dict[str, str]]:
     """List available serial ports, prioritizing USB-UART bridges (ESP32)."""
     ports = []
@@ -447,6 +461,71 @@ class ESP32Watermarker:
             "frame": frame,
         }
 
+    def wireless_send_ref_bits(
+        self,
+        peer_mac: str,
+        session_id: int,
+        orig_n_bits: int,
+        encoded_bits: List[int],
+    ) -> Dict[str, object]:
+        """Transmit encoded verification bits separately over ESP-NOW RF to peer_mac."""
+        mac_bytes = parse_mac_address(peer_mac)
+        enc_n = len(encoded_bits)
+        if enc_n == 0 or enc_n > 1536:
+            raise ValueError(f"encoded_bits length must be 1..1536, got {enc_n}.")
+        header = mac_bytes + struct.pack(
+            "<HHH",
+            int(session_id) & 0xFFFF,
+            int(orig_n_bits),
+            int(enc_n),
+        )
+        self._send_packet("B", header + _pack_bits_lsb(encoded_bits))
+        pl = self._recv_packet("b")
+        if len(pl) != 6:
+            raise ESP32ProtocolError(f"Unexpected ref-bits send reply length {len(pl)}.")
+        status, rf_us, retries = struct.unpack("<BIB", pl)
+        if status == 2:
+            raise ESP32ProtocolError("ESP32 rejected ref-bits payload.")
+        if status == 3:
+            raise ESP32ProtocolError(
+                f"ESP-NOW ref-bits ACK timed out for session {session_id} -> {peer_mac}."
+            )
+        return {
+            "status": "ok",
+            "rf_us": int(rf_us),
+            "retries": int(retries),
+            "orig_n_bits": int(orig_n_bits),
+            "encoded_n_bits": int(enc_n),
+        }
+
+    def fetch_rx_ref_bits(self) -> Optional[Dict[str, object]]:
+        """Fetch separately transmitted ESP-NOW encoded reference bits from Receiver ESP32."""
+        self._send_packet("G")
+        pl = self._recv_packet("g")
+        if len(pl) < 1:
+            raise ESP32ProtocolError("Empty ref-bits fetch reply from ESP32.")
+        if not bool(pl[0]):
+            return None
+        if len(pl) < 7:
+            raise ESP32ProtocolError(f"Truncated ref-bits fetch reply ({len(pl)} bytes).")
+        sid, orig_n, enc_n = struct.unpack("<HHH", pl[1:7])
+        expected_bytes = (enc_n + 7) // 8
+        raw_bits = pl[7:]
+        if len(raw_bits) != expected_bytes:
+            raise ESP32ProtocolError(
+                f"Ref-bits length mismatch: got {len(raw_bits)} bytes, expected {expected_bytes}."
+            )
+        enc_bits = _unpack_bits_lsb(raw_bits, enc_n)
+        enc_str = "".join(str(b) for b in enc_bits)
+        return {
+            "session_id": int(sid),
+            "orig_n_bits": int(orig_n),
+            "encoded_n_bits": int(enc_n),
+            "encoded_bits": enc_bits,
+            "encoded_str": enc_str,
+            "payload_str": enc_str[:orig_n],
+        }
+
     def wireless_send_frame(
         self,
         peer_mac: str,
@@ -536,9 +615,11 @@ class ESP32Watermarker:
         session_id: Optional[int] = None,
         band_high: int = 0,
         repetitions: int = 0,
+        orig_n_bits: Optional[int] = None,
     ) -> Tuple[List[np.ndarray], EmbedReport, Dict[str, object]]:
         """Embed watermark on ESP32 #1 and stream all audio frames over ESP-NOW to ESP32 #2."""
         n_bits = len(payload_bits)
+        eff_orig_bits = int(orig_n_bits) if orig_n_bits else n_bits
         total_frames = len(frames)
         if len(pairs) != n_bits:
             raise ValueError(f"len(pairs)={len(pairs)} != len(payload_bits)={n_bits}.")
@@ -547,6 +628,8 @@ class ESP32Watermarker:
 
         ping_info = self.ping()
         sid = session_id if session_id is not None else ((int(time.time() * 100) % 65000) + 1)
+
+        ref_stats = self.wireless_send_ref_bits(peer_mac, sid, eff_orig_bits, payload_bits)
 
         watermarked: List[np.ndarray] = []
         frame_results: List[EmbedResult] = []
@@ -612,5 +695,9 @@ class ESP32Watermarker:
             "total_proc_ms": round(total_dsp_us / 1000.0, 2),
             "rf_ms_per_frame": round((total_rf_us / max(1, total_frames)) / 1000.0, 2),
             "rf_total_ms": round(total_rf_us / 1000.0, 2),
+            "ref_bits_sent": True,
+            "ref_orig_n_bits": eff_orig_bits,
+            "ref_encoded_n_bits": n_bits,
+            "ref_rf_ms": round(ref_stats["rf_us"] / 1000.0, 2),
         }
         return watermarked, report, hw_stats

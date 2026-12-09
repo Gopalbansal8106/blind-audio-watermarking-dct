@@ -14,6 +14,7 @@ let localPort = "5000";
 // PC #2 Blind Decoder State
 let decActiveFrameIndex = 0;
 let decDctChart = null;
+let decBitCardsData = [];
 let lastSeenEventCounter = 0;
 let lastSeenPairCounter = 0;
 let pollTimer = null;
@@ -197,6 +198,9 @@ function initSocketListener() {
       socket.on("peer_paired", (info) => {
         onPeerPaired(info);
       });
+      socket.on("esp_ref_bits_received", (info) => {
+        updateEspRefBanner(info);
+      });
     } catch (e) {
       console.warn("Socket.IO fallback to HTTP polling:", e);
     }
@@ -220,6 +224,8 @@ async function checkReceivedLatest() {
     }
     if (data.has_file && data.event_counter !== lastSeenEventCounter) {
       onWatermarkedArrived(data);
+    } else if (data.has_ref_bits) {
+      updateEspRefBanner(data);
     }
   } catch (err) {
     // Ignore transient network polls
@@ -263,8 +269,26 @@ function onWatermarkedArrived(info) {
   }
 
   // Auto-run blind extraction if a key is entered
+  updateEspRefBanner(info);
   if (document.getElementById("decKey").value.trim()) {
     runBlindDecode();
+  }
+}
+
+function updateEspRefBanner(info) {
+  const bar = document.getElementById("espRefVerifyBar");
+  const desc = document.getElementById("espRefDesc");
+  const badge = document.getElementById("espRefBadge");
+  if (!bar) return;
+  if (info && info.has_ref_bits) {
+    bar.style.display = "flex";
+    const origN = info.ref_orig_n_bits || 32;
+    const encN = info.ref_encoded_n_bits || origN;
+    badge.className = "badge ok";
+    badge.innerText = `ESP-NOW Ref Bits (${origN}b ID / ${encN}b Encoded)`;
+    desc.innerText = "Sent separately over ESP-NOW RF (unused during blind decode) — click Verify to check against decoded output.";
+  } else {
+    bar.style.display = "none";
   }
 }
 
@@ -899,10 +923,18 @@ async function submitBlindDecodeRequest(url, options) {
     const player = document.getElementById("playerReceived");
     player.src = `/audio/received?t=${Date.now()}`;
 
+    decBitCardsData = data.bit_cards || [];
+    const detailsEl = document.getElementById("decVerifyDetails");
+    if (detailsEl) {
+      detailsEl.style.display = "none";
+      detailsEl.innerHTML = "";
+    }
+    updateEspRefBanner(data);
+
     renderHwTelemetry("decHwTelemetry", data.hw_stats, false);
-    renderRegisterGrid("decRegisterGrid", data.bit_cards, inspectDecoderFrame, decActiveFrameIndex);
+    renderRegisterGrid("decRegisterGrid", decBitCardsData, inspectDecoderFrame, decActiveFrameIndex);
     renderFlipTracker("decFlipTracker", data.flip_summary, data.extracted_payload, false);
-    const firstActive = data.bit_cards.length > 1 && data.bit_cards[0].confidence === 0 ? 1 : 0;
+    const firstActive = decBitCardsData.length > 1 && decBitCardsData[0].confidence === 0 ? 1 : 0;
     inspectDecoderFrame(firstActive);
   } catch (err) {
     console.error("Blind decode failed:", err);
@@ -1359,7 +1391,8 @@ async function sendViaEspNow() {
       badge.innerText = `ESP-NOW Sent -> ${data.peer_mac}`;
       badge.classList.add("active");
       statusEl.className = "transfer-status ok";
-      statusEl.innerText = `ESP-NOW transfer complete! ${data.frames_sent} frames (${data.packets_sent} packets, ${data.retries} retries) from ${data.src_mac} -> ${data.peer_mac} in ${data.rf_total_ms} ms (${data.rf_ms_per_frame} ms/f).`;
+      const refNote = data.ref_bits_sent ? ` + ${data.ref_encoded_n_bits} encoded ref bits sent separately (${data.ref_rf_ms} ms)` : "";
+      statusEl.innerText = `ESP-NOW transfer complete! ${data.frames_sent} frames (${data.packets_sent} packets, ${data.retries} retries) from ${data.src_mac} -> ${data.peer_mac} in ${data.rf_total_ms} ms (${data.rf_ms_per_frame} ms/f)${refNote}.`;
     } else {
       statusEl.className = "transfer-status err";
       statusEl.innerText = data.error || "ESP-NOW transfer failed.";
@@ -1517,4 +1550,72 @@ function renderFlipTracker(elementId, flipSummary, extractedPayload, isEncoder) 
       <div><strong>Recovered:</strong> ${extHtml}</div>
     </div>
   `;
+}
+
+async function verifyAgainstEspRef() {
+  const btn = document.getElementById("btnVerifyEspRef");
+  const detailsEl = document.getElementById("decVerifyDetails");
+  const badgeEl = document.getElementById("espRefBadge");
+  if (btn) {
+    btn.disabled = true;
+    btn.innerText = "Verifying...";
+  }
+  try {
+    const manualRef = (document.getElementById("decRefPayload")?.value || "").trim();
+    const res = await fetch("/api/verify-received", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(manualRef ? { reference_payload: manualRef } : {}),
+    });
+    const data = await res.json();
+    if (!res.ok || data.error) {
+      alert("Verification Error: " + (data.error || "Failed"));
+      return;
+    }
+
+    document.getElementById("decBer").innerText = data.eval_ber.toFixed(4);
+    document.getElementById("decNc").innerText = (data.eval_nc >= 0 ? "+" : "") + data.eval_nc.toFixed(4);
+    if (document.getElementById("decRefPayload") && !manualRef && data.ref_payload) {
+      document.getElementById("decRefPayload").value = data.ref_payload;
+    }
+
+    if (Array.isArray(data.bit_matched) && decBitCardsData.length === data.bit_matched.length) {
+      decBitCardsData = decBitCardsData.map((card, idx) => ({ ...card, matched: data.bit_matched[idx] }));
+      renderRegisterGrid("decRegisterGrid", decBitCardsData, inspectDecoderFrame, decActiveFrameIndex);
+    }
+    renderFlipTracker("decFlipTracker", data.flip_summary, data.extracted_payload, false);
+
+    if (badgeEl) {
+      badgeEl.className = data.verified_match ? "badge ok" : "badge warn";
+      badgeEl.innerText = data.verified_match
+        ? "VERIFIED: Exact Payload Match"
+        : `MISMATCH: ${data.flip_summary.final_flips} Bit(s) Flipped`;
+    }
+
+    if (detailsEl) {
+      const encRow = data.ref_encoded_bits
+        ? `<div style="margin-top: 6px;">
+             <strong>Encoded Frame Bits (${data.encoded_matches} / ${data.encoded_total} matched, raw BER ${data.encoded_ber.toFixed(4)}):</strong><br>
+             <code>Sent RF: ${data.ref_encoded_bits}</code><br>
+             <code>Raw Dec: ${data.raw_extracted_bits}</code>
+           </div>`
+        : "";
+      detailsEl.style.display = "block";
+      detailsEl.innerHTML = `
+        <div><strong>Post-Decode Verification vs. Separately Sent ESP-NOW Bits:</strong>
+          <span style="font-weight: 700; color: ${data.verified_match ? "#065f46" : "var(--danger)"};">
+            ${data.verified_match ? "PASS (BER 0.0000, NC +1.0000)" : `FAIL (BER ${data.eval_ber.toFixed(4)})`}
+          </span>
+        </div>
+        ${encRow}
+      `;
+    }
+  } catch (err) {
+    console.error("ESP-NOW ref verification failed:", err);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.innerText = "Verify vs. Sent Encoded Bits";
+    }
+  }
 }

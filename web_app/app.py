@@ -122,8 +122,33 @@ def _stop_esp32_rx_listener() -> None:
 
 
 def _esp32_rx_poll_loop(port: str, stop_ev: threading.Event) -> None:
-    """Poll connected Receiver ESP32 over USB for completed ESP-NOW audio frames."""
+    """Poll connected Receiver ESP32 over USB for completed ESP-NOW frames and ref bits."""
     sessions: Dict[int, Dict[str, Any]] = {}
+    ref_by_session: Dict[int, Dict[str, Any]] = {}
+    idle_ticks = 0
+
+    def _poll_ref_bits(esp_handle: ESP32Watermarker) -> None:
+        ref_pkt = esp_handle.fetch_rx_ref_bits()
+        if not ref_pkt:
+            return
+        r_sid = int(ref_pkt["session_id"])
+        ref_by_session[r_sid] = ref_pkt
+        if received_session.get("ref_session_id") == r_sid:
+            r_at = datetime.now().strftime("%H:%M:%S")
+            received_session.update({
+                "has_ref_bits": True,
+                "ref_payload": ref_pkt["payload_str"],
+                "ref_encoded_bits": ref_pkt["encoded_str"],
+                "ref_received_at": r_at,
+            })
+            socketio.emit("esp_ref_bits_received", {
+                "has_ref_bits": True,
+                "session_id": r_sid,
+                "ref_orig_n_bits": int(ref_pkt["orig_n_bits"]),
+                "ref_encoded_n_bits": int(ref_pkt["encoded_n_bits"]),
+                "ref_received_at": r_at,
+            })
+
     while not stop_ev.is_set():
         pkt = None
         try:
@@ -132,6 +157,8 @@ def _esp32_rx_poll_loop(port: str, stop_ev: threading.Event) -> None:
                 if not _esp32_rx["running"] or esp is None:
                     break
                 pkt = esp.fetch_rx_frame()
+                if pkt is None and (idle_ticks % 8 == 0):
+                    _poll_ref_bits(esp)
         except (ESP32ProtocolError, OSError, ValueError) as exc:
             with _esp32_lock:
                 _esp32_rx["last_error"] = str(exc)
@@ -139,8 +166,10 @@ def _esp32_rx_poll_loop(port: str, stop_ev: threading.Event) -> None:
             break
 
         if pkt is None:
+            idle_ticks += 1
             stop_ev.wait(0.012)
             continue
+        idle_ticks = 0
 
         sid = int(pkt["session_id"])
         fidx = int(pkt["frame_idx"])
@@ -180,6 +209,15 @@ def _esp32_rx_poll_loop(port: str, stop_ev: threading.Event) -> None:
             _esp32_rx["last_error"] = None
 
         if len(sess["frames"]) >= tot and tot > 0:
+            if sid not in ref_by_session:
+                try:
+                    with _esp32_lock:
+                        esp = _esp32_rx.get("esp")
+                        if _esp32_rx["running"] and esp is not None:
+                            _poll_ref_bits(esp)
+                except (ESP32ProtocolError, OSError, ValueError):
+                    pass
+
             ordered = [sess["frames"][i] for i in range(tot)]
             samples = reconstruct(ordered, tot * n_samp)
             recv_path = os.path.join(OUTPUT_DIR, "received_watermarked.wav")
@@ -194,6 +232,7 @@ def _esp32_rx_poll_loop(port: str, stop_ev: threading.Event) -> None:
             sender_label = f"ESP32 ESP-NOW ({port}, avg {avg_rssi} dBm)"
             eff_band_high = sess.get("band_high") or received_session["band_high"]
             eff_reps = sess.get("repetitions") or received_session.get("repetitions", 1)
+            ref_info = ref_by_session.pop(sid, None)
 
             received_session.update({
                 "has_file": True,
@@ -208,6 +247,12 @@ def _esp32_rx_poll_loop(port: str, stop_ev: threading.Event) -> None:
                 "frames": frames_split,
                 "pairs": [],
                 "extract_report": None,
+                "raw_extract_report": None,
+                "has_ref_bits": bool(ref_info),
+                "ref_payload": ref_info["payload_str"] if ref_info else "",
+                "ref_encoded_bits": ref_info["encoded_str"] if ref_info else "",
+                "ref_session_id": sid,
+                "ref_received_at": received_at if ref_info else None,
                 "event_counter": received_session["event_counter"] + 1,
             })
 
@@ -220,8 +265,11 @@ def _esp32_rx_poll_loop(port: str, stop_ev: threading.Event) -> None:
                 "frame_size": n_samp,
                 "band_low": received_session["band_low"],
                 "band_high": eff_band_high,
-                "n_bits": received_session["n_bits"],
+                "n_bits": int(ref_info["orig_n_bits"]) if ref_info else received_session["n_bits"],
                 "repetitions": eff_reps,
+                "has_ref_bits": bool(ref_info),
+                "ref_orig_n_bits": int(ref_info["orig_n_bits"]) if ref_info else 0,
+                "ref_encoded_n_bits": int(ref_info["encoded_n_bits"]) if ref_info else 0,
                 "bytes_received": os.path.getsize(recv_path),
                 "avg_rssi": avg_rssi,
                 "transfer_ms": transfer_ms,
@@ -286,6 +334,12 @@ received_session: Dict[str, Any] = {
     "frames": [],
     "pairs": [],
     "extract_report": None,
+    "raw_extract_report": None,
+    "has_ref_bits": False,
+    "ref_payload": "",
+    "ref_encoded_bits": "",
+    "ref_session_id": None,
+    "ref_received_at": None,
     "event_counter": 0,
     "paired_sender_name": None,
     "paired_at": None,
@@ -711,6 +765,7 @@ def process_audio():
                     max_distortion_limit=distortion_limit,
                     band_high=band_high,
                     repetitions=repetitions,
+                    orig_n_bits=n_bits,
                 )
 
             wm_frames, embed_rep, tx_hw = _with_esp32_port(port, _do_espnow_tx)
@@ -1314,6 +1369,10 @@ def get_received_latest():
         "band_high": received_session["band_high"],
         "n_bits": received_session["n_bits"],
         "repetitions": received_session["repetitions"],
+        "has_ref_bits": bool(received_session.get("has_ref_bits")),
+        "ref_orig_n_bits": len(received_session.get("ref_payload", "")),
+        "ref_encoded_n_bits": len(received_session.get("ref_encoded_bits", "")),
+        "ref_received_at": received_session.get("ref_received_at"),
         "event_counter": received_session["event_counter"],
         "paired_sender_name": received_session["paired_sender_name"],
         "paired_at": received_session["paired_at"],
@@ -1459,6 +1518,7 @@ def blind_decode():
     extract_rep = decode_repeated_report(raw_extract_rep, n_bits, repetitions)
     received_session["pairs"] = pairs
     received_session["extract_report"] = extract_rep
+    received_session["raw_extract_report"] = raw_extract_rep
 
     ref_bits = None
     eval_ber = None
@@ -1507,8 +1567,71 @@ def blind_decode():
         "repetitions": repetitions,
         "compute_engine": compute_engine,
         "hw_stats": hw_stats,
+        "has_ref_bits": bool(received_session.get("has_ref_bits")),
+        "ref_orig_n_bits": len(received_session.get("ref_payload", "")),
+        "ref_encoded_n_bits": len(received_session.get("ref_encoded_bits", "")),
         "flip_summary": _summarize_flip_metrics(ref_bits, raw_extract_rep, extract_rep, repetitions),
         "bit_cards": bit_cards,
+    })
+
+
+@app.route("/api/verify-received", methods=["POST"])
+def verify_received_against_ref():
+    """Post-decode check comparing blindly extracted bits against separately transmitted ESP-NOW encoded bits."""
+    extract_rep = received_session.get("extract_report")
+    raw_extract_rep = received_session.get("raw_extract_report")
+    if extract_rep is None or raw_extract_rep is None:
+        return jsonify({"error": "Run Blindly Extract first before verifying."}), 400
+
+    data = request.json or {}
+    ref_payload_str = str(data.get("reference_payload") or received_session.get("ref_payload") or "").strip()
+    ref_enc_str = str(data.get("reference_encoded_bits") or received_session.get("ref_encoded_bits") or "").strip()
+    if not ref_payload_str:
+        return jsonify({
+            "error": "No separate reference bits received via ESP-NOW (or enter Reference ID manually)."
+        }), 400
+
+    ref_bits, err = _validate_binary_payload(ref_payload_str)
+    if err or ref_bits is None:
+        return jsonify({"error": err or "Invalid reference payload"}), 400
+    n_bits = len(extract_rep.payload)
+    if len(ref_bits) != n_bits:
+        return jsonify({
+            "error": f"Reference length ({len(ref_bits)}) does not match extracted length ({n_bits})."
+        }), 400
+
+    reps = int(received_session.get("repetitions", 1))
+    erasure_mask = [br.is_erasure for br in extract_rep.bit_results]
+    eval_ber = round(float(ber(ref_bits, extract_rep.payload, erasure_mask=erasure_mask)), 4)
+    eval_nc = round(float(normalized_correlation(ref_bits, extract_rep.payload)), 4)
+    flip_summary = _summarize_flip_metrics(ref_bits, raw_extract_rep, extract_rep, reps)
+    bit_matched = [
+        bool(ref_bits[i] == br.bit and not br.is_erasure)
+        for i, br in enumerate(extract_rep.bit_results)
+    ]
+
+    raw_ext_str = raw_extract_rep.payload_str()
+    enc_total = len(ref_enc_str) if ref_enc_str else len(raw_ext_str)
+    enc_matches = None
+    enc_ber = None
+    if ref_enc_str and len(ref_enc_str) == len(raw_ext_str):
+        enc_matches = sum(1 for a, b in zip(ref_enc_str, raw_ext_str) if a == b)
+        enc_ber = round(float((enc_total - enc_matches) / max(1, enc_total)), 4)
+
+    return jsonify({
+        "status": "verified",
+        "verified_match": bool(eval_ber == 0.0),
+        "eval_ber": eval_ber,
+        "eval_nc": eval_nc,
+        "extracted_payload": extract_rep.payload_str(),
+        "ref_payload": ref_payload_str,
+        "raw_extracted_bits": raw_ext_str,
+        "ref_encoded_bits": ref_enc_str,
+        "encoded_matches": enc_matches,
+        "encoded_total": enc_total,
+        "encoded_ber": enc_ber,
+        "bit_matched": bit_matched,
+        "flip_summary": flip_summary,
     })
 
 
@@ -1735,9 +1858,19 @@ def wireless_send_existing():
 
     sid = (int(time.time() * 100) % 65000) + 1
     total_frames = len(frames)
+    tx_payload_str = str(active_session.get("payload_str", "")).strip()
+    tx_band_high = int(active_session.get("band_high", 256))
+    tx_reps = int(active_session.get("repetitions", 1))
+    tx_encoded_bits = (
+        repeat_payload([int(b) for b in tx_payload_str], tx_reps) if tx_payload_str else []
+    )
 
     def _tx_all(esp):
         ping_info = esp.ping()
+        ref_rf_ms = 0.0
+        if tx_encoded_bits:
+            ref_st = esp.wireless_send_ref_bits(peer_mac, sid, len(tx_payload_str), tx_encoded_bits)
+            ref_rf_ms = round(ref_st["rf_us"] / 1000.0, 2)
         t_rf_us = 0
         t_retries = 0
         t_pkts = 0
@@ -1750,14 +1883,16 @@ def wireless_send_existing():
                 frame=frame,
                 embed=False,
                 echo_pcm=False,
+                band_high=tx_band_high,
+                repetitions=tx_reps,
             )
             t_rf_us += st["rf_us"]
             t_retries += st["retries"]
             t_pkts += st["packets_sent"]
-        return ping_info, t_rf_us, t_retries, t_pkts
+        return ping_info, t_rf_us, t_retries, t_pkts, ref_rf_ms
 
     try:
-        ping_info, rf_us, retries, pkts = _with_esp32_port(port, _tx_all)
+        ping_info, rf_us, retries, pkts, ref_rf_ms = _with_esp32_port(port, _tx_all)
     except (ESP32ProtocolError, OSError, ValueError) as exc:
         return jsonify({"error": f"ESP-NOW wireless send failed ({port}): {exc}"}), 502
 
@@ -1773,10 +1908,14 @@ def wireless_send_existing():
         "retries": retries,
         "rf_total_ms": round(rf_us / 1000.0, 2),
         "rf_ms_per_frame": round((rf_us / max(1, total_frames)) / 1000.0, 2),
+        "ref_bits_sent": bool(tx_encoded_bits),
+        "ref_orig_n_bits": len(tx_payload_str),
+        "ref_encoded_n_bits": len(tx_encoded_bits),
+        "ref_rf_ms": ref_rf_ms,
         "band_low": active_session.get("band_low", 8),
-        "band_high": active_session.get("band_high", 256),
-        "repetitions": active_session.get("repetitions", 1),
-        "n_bits": len(active_session.get("payload_str", "")) or 32,
+        "band_high": tx_band_high,
+        "repetitions": tx_reps,
+        "n_bits": len(tx_payload_str) or 32,
     })
 
 

@@ -27,7 +27,7 @@ static const uint32_t SERIAL_BAUD = 921600;
 static const uint16_t MAX_N = 4096;
 static const uint8_t LED_PIN = 2;  // Standard ESP32 DevKit onboard blue LED
 static const float EPSILON = 1e-8f;
-static const uint8_t FW_VERSION = 2;
+static const uint8_t FW_VERSION = 3;
 
 // ESP-NOW RF parameters (v1.0 max packet = 250 bytes)
 static const uint8_t RF_MAGIC_0 = 'W';
@@ -36,6 +36,9 @@ static const uint8_t PKT_DATA = 0x01;
 static const uint8_t PKT_ACK = 0x02;
 static const uint8_t PKT_BEACON = 0x04;
 static const uint8_t PKT_SCAN_REQ = 0x05;
+static const uint8_t PKT_REF_BITS = 0x06;
+static const uint16_t REF_FRAME_SENTINEL = 0xFFFF;
+static const uint16_t MAX_REF_BYTES = 192;  // up to 1536 encoded bits in one 250B ESP-NOW packet
 static const uint8_t CHUNK_BYTES = 224;
 static const uint8_t RX_SLOTS = 1;
 static const uint8_t MAX_PEERS = 8;
@@ -94,6 +97,13 @@ static uint8_t rx_q_count = 0;
 static bool rx_has_last_done = false;
 static uint16_t rx_last_done_session = 0;
 static uint16_t rx_last_done_frame = 0;
+
+// Separate ESP-NOW reference/encoded bits storage for post-decode verification
+static volatile bool rx_ref_valid = false;
+static uint16_t rx_ref_session = 0;
+static uint16_t rx_ref_orig_bits = 0;
+static uint16_t rx_ref_enc_bits = 0;
+static uint8_t rx_ref_bytes[MAX_REF_BYTES];
 
 // Deferred replies executed cleanly outside Wi-Fi ISR/callback context
 static volatile bool pending_ack_req = false;
@@ -513,6 +523,26 @@ static void on_espnow_recv(const esp_now_recv_info_t *info, const uint8_t *data,
       tx_ack_mask = read_u64(&data[10]);
       tx_ack_ready = true;
     }
+  } else if (pkt_type == PKT_REF_BITS && len >= 10) {
+    if (rx_enabled) {
+      uint16_t sid = read_u16(&data[4]);
+      uint16_t orig_n = read_u16(&data[6]);
+      uint16_t enc_n = read_u16(&data[8]);
+      size_t blen = (size_t)((enc_n + 7) / 8);
+      if (enc_n > 0 && blen <= MAX_REF_BYTES && len == (int)(10 + blen)) {
+        rx_ref_valid = true;
+        rx_ref_session = sid;
+        rx_ref_orig_bits = orig_n;
+        rx_ref_enc_bits = enc_n;
+        memcpy(rx_ref_bytes, &data[10], blen);
+        memcpy(pending_ack_mac, src_mac, 6);
+        pending_ack_session = sid;
+        pending_ack_frame = REF_FRAME_SENTINEL;
+        pending_ack_status = 0;
+        pending_ack_mask = 1ULL;
+        pending_ack_req = true;
+      }
+    }
   } else if (pkt_type == PKT_DATA && len >= 16) {
     if (rx_enabled) {
       uint8_t flags = data[3];
@@ -869,6 +899,7 @@ static void handle_rx_mode(const uint8_t *pl, uint16_t len) {
     rx_q_tail = 0;
     rx_q_count = 0;
     rx_has_last_done = false;
+    rx_ref_valid = false;
     pending_ack_req = false;
     rx_complete_led = false;
     tx_session_led = false;
@@ -932,6 +963,104 @@ static void handle_fetch_rx_frame() {
   tx_payload[10] = meta_byte;
   send_packet('f', tx_payload, (uint16_t)(11 + 2 * n));
   update_led_output();
+}
+
+static void handle_fetch_rx_ref_bits() {
+  bool has_ref = false;
+  uint16_t sid = 0;
+  uint16_t orig_n = 0;
+  uint16_t enc_n = 0;
+  size_t blen = 0;
+
+  portENTER_CRITICAL(&espnow_mux);
+  if (rx_ref_valid) {
+    has_ref = true;
+    sid = rx_ref_session;
+    orig_n = rx_ref_orig_bits;
+    enc_n = rx_ref_enc_bits;
+    blen = (size_t)((enc_n + 7) / 8);
+    if (blen > MAX_REF_BYTES) blen = MAX_REF_BYTES;
+    memcpy(&tx_payload[7], rx_ref_bytes, blen);
+    rx_ref_valid = false;
+  }
+  portEXIT_CRITICAL(&espnow_mux);
+
+  if (!has_ref) {
+    tx_payload[0] = 0;
+    send_packet('g', tx_payload, 1);
+    return;
+  }
+
+  tx_payload[0] = 1;
+  write_u16(&tx_payload[1], sid);
+  write_u16(&tx_payload[3], orig_n);
+  write_u16(&tx_payload[5], enc_n);
+  send_packet('g', tx_payload, (uint16_t)(7 + blen));
+}
+
+static void handle_wireless_send_ref_bits(const uint8_t *pl, uint16_t len) {
+  if (len < 12) return;
+  const uint8_t *peer_mac = &pl[0];
+  uint16_t sid = read_u16(&pl[6]);
+  uint16_t orig_n = read_u16(&pl[8]);
+  uint16_t enc_n = read_u16(&pl[10]);
+  size_t blen = (size_t)((enc_n + 7) / 8);
+
+  if (enc_n == 0 || blen > MAX_REF_BYTES || len != (uint16_t)(12 + blen)) {
+    tx_payload[0] = 2;  // bad args
+    write_u32(&tx_payload[1], 0);
+    tx_payload[5] = 0;
+    send_packet('b', tx_payload, 6);
+    return;
+  }
+
+  ensure_espnow_peer(peer_mac);
+  uint8_t rf_pkt[10 + MAX_REF_BYTES];
+  rf_pkt[0] = RF_MAGIC_0;
+  rf_pkt[1] = RF_MAGIC_1;
+  rf_pkt[2] = PKT_REF_BITS;
+  rf_pkt[3] = 0x00;
+  write_u16(&rf_pkt[4], sid);
+  write_u16(&rf_pkt[6], orig_n);
+  write_u16(&rf_pkt[8], enc_n);
+  memcpy(&rf_pkt[10], &pl[12], blen);
+
+  uint8_t retries = 0;
+  bool rf_done = false;
+  int64_t rf_t0 = esp_timer_get_time();
+
+  for (uint8_t round = 0; round < 10 && !rf_done; round++) {
+    portENTER_CRITICAL(&espnow_mux);
+    tx_wait_session = sid;
+    tx_wait_frame = REF_FRAME_SENTINEL;
+    tx_ack_ready = false;
+    tx_ack_status = 0;
+    tx_ack_mask = 0;
+    portEXIT_CRITICAL(&espnow_mux);
+
+    send_rf_blocking(peer_mac, rf_pkt, 10 + blen, 20);
+
+    uint32_t wait_t0 = millis();
+    bool got_ack = false;
+    while (millis() - wait_t0 < 90) {
+      portENTER_CRITICAL(&espnow_mux);
+      got_ack = tx_ack_ready;
+      portEXIT_CRITICAL(&espnow_mux);
+      if (got_ack) break;
+      delayMicroseconds(100);
+    }
+    if (got_ack) {
+      rf_done = true;
+      break;
+    }
+    retries++;
+  }
+
+  uint32_t rf_us = (uint32_t)(esp_timer_get_time() - rf_t0);
+  tx_payload[0] = rf_done ? 0 : 3;
+  write_u32(&tx_payload[1], rf_us);
+  tx_payload[5] = retries;
+  send_packet('b', tx_payload, 6);
 }
 
 static void handle_wireless_send(const uint8_t *pl, uint16_t len) {
@@ -1212,6 +1341,10 @@ void loop() {
     handle_rx_mode(rx_payload, plen);
   } else if (cmd == 'F') {
     handle_fetch_rx_frame();
+  } else if (cmd == 'G') {
+    handle_fetch_rx_ref_bits();
+  } else if (cmd == 'B') {
+    handle_wireless_send_ref_bits(rx_payload, plen);
   } else if (cmd == 'W') {
     handle_wireless_send(rx_payload, plen);
   }
